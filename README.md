@@ -20,7 +20,7 @@ From this checkout, in a terminal:
 pi -e ./index.ts --model kimi-coding/k3-256k --name dokana-demo
 ```
 
-`-e` loads the extension for this invocation without installing it. The bundled Node CLI supplies the extension's SDK dependencies; `npm ci` is **not required for this use**. Jester keeps the tools already enabled in Pi. You can limit its ordinary model tools with `--tools delegate,task_status`; this does not change Alfred's allowlist, sandbox either role, or disable all separately configured MCP tools. Use a trusted working directory and Pi configuration.
+`-e` loads the extension for this invocation without installing it. The bundled Node CLI supplies the extension's SDK dependencies; `npm ci` is **not required for this use**. Jester keeps the tools already enabled in Pi. Foreground tool flags do not change Alfred's allowlist or sandbox either role. Use a trusted working directory and Pi configuration.
 
 For a real `kimi-coding/k3-256k` request, configure Pi's `Kimi For Coding` provider with an authorized `KIMI_API_KEY` or use Pi's `/login` with an eligible Kimi Code subscription. The selected model must be available to that credential and account; a catalog entry or successful selection does not establish entitlement. Workers use the same foreground provider registry for streaming, so real requests use its configured credentials and can incur charges. The offline regression does not verify account access.
 
@@ -57,7 +57,7 @@ The extension requests `0700` when creating state and worker directories. It doe
 
 Workers run in the same Node process with separate Pi sessions. Alfred gets `delegate`, `task_status`, `read`, `bash`, `edit`, `write`, `grep`, `find`, and `ls` from the Pi role policy in `runtime/roles.mjs`, not from the foreground's tool selection. The assigned role is persisted and reused on resume. Pre-role tasks and their descendants keep only `delegate` and `task_status`; replaying an old request does not upgrade it to Alfred.
 
-Workers do not load foreground history, extensions, skills, or project context and do not open their own credential store. They use the host registry with the selected provider model at worker session open; an `unknown` or virtual model cannot delegate through this adapter. Tool and context isolation is not an OS, filesystem, or network sandbox: Alfred's built-ins (including `bash`) run with your Pi process's access. Pass necessary context in the task without putting secrets in it.
+Workers do not load foreground history, extensions, skills, or project context and do not open their own credential store. Each worker turn uses Pi's current model and registry when the worker session opens, including a model selected via `--model`. An `unknown` or virtual model cannot delegate through this adapter. Tool and context isolation is not an OS, filesystem, or network sandbox: Alfred's built-ins (including `bash`) run with your Pi process's access. Pass necessary context in the task without putting secrets in it.
 
 ## Recovery and limits
 
@@ -82,7 +82,7 @@ PI_CLI="$(command -v pi)" npm run test:all
 | --- | --- |
 | `npm test` | `runtime/host-test.mjs` tests the real SDK foreground, worker isolation, branch delivery, restart deduplication, and the warning for an interrupted follow-up. `worker-spike/src/journal-test.mjs` checks status scope, timestamps, legacy migration, and SQLite recovery (including a killed writer and `needs_review`); `worker-spike/runtime/pool-test.mjs` checks the persistent pool. |
 | `npm run test:spikes` | `integration/check.mjs`, `worker-spike/src/verify.mjs`, and `root-spike/smoke.mjs` exercise the original in-memory delegation spike via the local npm Pi 1.7.0 SDK. The runner enters `root-spike/` for its smoke test. |
-| `npm run test:cli -- "$(command -v pi)"` | Runs the external Node CLI against a loopback `kimi-coding/k3-256k` endpoint. Checks Jester → Alfred → Alfred on the same selected model, an actual Alfred `read`, role rejection, and read-only subtree status. `--shallow` skips recursion in the standalone-extension check; the full regression does not use it. |
+| `npm run test:cli -- "$(command -v pi)"` | Runs the external Node CLI against a loopback `kimi-coding` endpoint. Checks Jester → Alfred → Alfred on the same model selected via `--model`, inherited foreground tools, an actual Alfred `read`, role rejection, and read-only subtree status. `--shallow` skips recursion in the standalone-extension check; the full regression does not use it. |
 | `npm run test:sigkill` | `worker-spike/runtime/sigkill-recovery-test.mjs` kills Pi after the child result is durable but before the parent resumes. Restart must reopen the same parent transcript with Alfred's tool policy and consume the result without rerunning the child. |
 
 Regression commands use scratch state and do not read your Pi credentials or contact a real model provider. The loopback CLI check is not a manual TUI or real-provider test. The separate `model-probe/check.mjs` inspects the user's local Pi configuration and is deliberately excluded. For the old in-memory implementation, see [worker verification](worker-spike/README.md) and [foreground smoke](root-spike/README.md).

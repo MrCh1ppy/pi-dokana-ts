@@ -16,7 +16,7 @@ const scratch = mkdtempSync(join(tmpdir(), "dokana-cli-"));
 const extension = join(scratch, "standalone-extension");
 const entry = join(extension, "index.ts");
 const probe = join(scratch, "probe.ts");
-const provider = "kimi-coding", model = "k3-256k";
+const provider = "kimi-coding", model = "k3-256k-dokana-test";
 const shallow = process.argv[3] === "--shallow";
 const rootResult = shallow ? "root loopback result" : "root incorporated: child incorporated: grandchild leaf result";
 const stages = [], serverErrors = [];
@@ -96,7 +96,7 @@ async function rpc(name, args, action) {
   writeFileSync(join(cwd, "fixture.txt"), "dokana scratch fixture\n");
   if (args.length) writeFileSync(join(agent, "models.json"), JSON.stringify({ providers: { [provider]: {
     baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: "openai-completions", apiKey: "local-test-placeholder",
-    models: [{ id: model, name: "Loopback probe", contextWindow: 262144, maxTokens: 512 }],
+    models: ["k3-256k", model].map((id) => ({ id, name: id, contextWindow: 262144, maxTokens: 512 })),
   } } }));
   const child = spawn(pi, ["--mode", "rpc", "--no-extensions", "--no-skills", "--no-prompt-templates",
     "-e", entry, "-e", probe, ...args], {
