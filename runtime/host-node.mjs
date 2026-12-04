@@ -8,6 +8,11 @@ export const delegateTool = {
   parameters: Type.Object({ task: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
 };
 
+export const taskStatusTool = {
+  name: "task_status", label: "Task status",
+  parameters: Type.Object({ taskId: Type.Optional(Type.String()), runId: Type.Optional(Type.String()), tree: Type.Optional(Type.Boolean()) }, { additionalProperties: false }),
+};
+
 export function requireTask(task) {
   if (typeof task !== "string" || !task.trim()) throw new Error("delegate requires a non-empty task");
   return task.trim();
@@ -41,7 +46,7 @@ export async function openHostNode({ cwd, stateDir, sessionFile, onEvent }, ctx)
     getPrompts: () => ({ ...empty, prompts: [] }),
     getThemes: () => ({ ...empty, themes: [] }),
     getAgentsFiles: () => ({ agentsFiles: [] }),
-    getSystemPrompt: () => "Complete the assigned task. Answer directly or delegate one self-contained child task at a time, then use the returned child result to continue.",
+    getSystemPrompt: () => "Complete the assigned task. Preserve any explicitly requested remaining steps and stopping condition across delegation; continue those steps after child results before answering. Answer directly when appropriate, or delegate one self-contained child task at a time. Use task_status for progress.",
     getSystemPromptSource: () => undefined,
     getAppendSystemPrompt: () => [],
     getAppendSystemPromptSources: () => [],
@@ -51,15 +56,23 @@ export async function openHostNode({ cwd, stateDir, sessionFile, onEvent }, ctx)
   const { session } = await createAgentSession({
     cwd, agentDir: stateDir, sessionManager, resourceLoader, modelRuntime, model, thinkingLevel: "off",
     settingsManager: SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false }, cacheWarming: "off" }),
-    tools: ["delegate"],
+    tools: ["delegate", "task_status"],
     customTools: [{
       ...delegateTool,
       description: "Queue one child task. Continue when the pool returns its result.",
       async execute(callId, { task }) {
         const receipt = await onEvent("delegate", { key: callId, task: requireTask(task) });
         return { content: [{ type: "text", text: JSON.stringify(receipt) }], details: receipt, terminate: true };
-      },
-    }],
+      }
+    }, {
+        ...taskStatusTool,
+        description: "Read status for descendants of this task without waking or changing workers.",
+        async execute(_callId, input) {
+          const result = await onEvent("task_status", input);
+          return { content: [{ type: "text", text: JSON.stringify(result) }] };
+        },
+        }
+    ],
   });
   return { restored, session: {
     sessionFile: session.sessionFile,

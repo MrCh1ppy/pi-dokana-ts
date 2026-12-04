@@ -2,6 +2,12 @@
 
 A Pi extension that lets the foreground model answer directly or call `delegate({ task })` with a self-contained task. Delegation returns `Task accepted: <id>` and ends the submitting turn when `delegate` is the only tool call. The foreground can accept more input while the pool works. When a terminal result is ready, the extension waits for an idle foreground on the submitting branch, posts a `pi-dokana:result` message, and **starts a new foreground model turn** to integrate it. The receipt is not the final answer.
 
+`task_status` reads the journal without waking workers or changing state. With no arguments the foreground sees only the root tasks submitted by its session; a worker sees only its direct children. `{"runId":"…"}` selects one run, and `"tree":true` includes descendants of the selection (or expands the default listing). A worker cannot query its own run, ancestors, siblings, or other trees. Unknown or unauthorized `runId` values are rejected. `taskId` filters the authorized result.
+
+Each row includes task/run IDs, parent, status, `waitingFor`, `activeAttempt`, `delivery`, `terminal`, and up to ten `recentEvents` in sequence order. `createdAt` is the task's stored creation time; `updatedAt` is the timestamp of the latest event recorded for that run, not of a query or a change to another run. New events store ISO 8601 UTC timestamps in `at`. For a legacy event `at` is `null` (unknown); `updatedAt` is also `null` when the latest event has no timestamp or there are no events. Existing journals are upgraded without backfilling or rewriting those rows.
+
+`activeAttempt` is set only while the run is `running`. A child delivery is `pending` while its parent still waits on it and `consumed` once the journal assigns it to a resumed parent attempt. That is not proof that a model read the result, or that the foreground received it. `terminal` reflects the persisted run state, independently of delivery.
+
 ## Try it interactively
 
 Use the **Node.js build of Pi 1.8.0** and Node **22.19.0 or newer**. The journal uses Node's built-in `node:sqlite` (`DatabaseSync`); no SQLite CLI or native npm SQLite add-on is needed. Node 22 may print an experimental SQLite warning. Use the Node build, not the Bun standalone executable.
@@ -9,10 +15,10 @@ Use the **Node.js build of Pi 1.8.0** and Node **22.19.0 or newer**. The journal
 From this checkout, in a terminal:
 
 ```sh
-pi -e ./index.ts --model kimi-coding/k3-256k --tools delegate --name dokana-demo
+pi -e ./index.ts --model kimi-coding/k3-256k --tools delegate,task_status --name dokana-demo
 ```
 
-`-e` loads the extension for this invocation without installing it. The bundled Node CLI supplies the extension's SDK dependencies; `npm ci` is **not required for this use**. `--tools delegate` limits the demo's ordinary model tools; it is not a sandbox or a way to disable all separately configured MCP tools. Use a trusted working directory and Pi configuration.
+`-e` loads the extension for this invocation without installing it. The bundled Node CLI supplies the extension's SDK dependencies; `npm ci` is **not required for this use**. `--tools delegate,task_status` limits the demo's ordinary model tools; it is not a sandbox or a way to disable all separately configured MCP tools. Use a trusted working directory and Pi configuration.
 
 For a real `kimi-coding/k3-256k` request, configure Pi's `Kimi For Coding` provider with an authorized `KIMI_API_KEY` or use Pi's `/login` with an eligible Kimi Code subscription. The selected model must be available to that credential and account; a catalog entry or successful selection does not establish entitlement. Workers use the same foreground provider registry for streaming, so real requests use its configured credentials and can incur charges. The offline regression does not verify account access.
 
@@ -22,7 +28,7 @@ Try these prompts in order:
 2. `Use delegate with this task: Compare two ways to organize a five-item reading list. Give one trade-off for each and recommend one. Stop after the receipt, then use the result to answer me.`
 3. Optional nested example: `Delegate a task to draft a three-line poem about rain. Tell the worker to delegate one child task to suggest a final image, then use the child's answer in the poem.`
 
-These are model instructions, not slash commands. The model decides whether to call the tool. For deterministic offline examples of direct answers and nested delegation, run the CLI check below.
+These are model instructions, not slash commands. The model decides whether to call the tool. For an explicit chain (for example, research, then compare, then recommend), tell it to preserve the remaining steps and stopping condition when delegating; ordinary requests can still be answered directly. Use `task_status` to inspect progress without waking workers. For deterministic offline examples of direct answers and nested delegation, run the CLI check below.
 
 ## Exit and resume
 
@@ -30,7 +36,7 @@ These are model instructions, not slash commands. The model decides whether to c
 - Reopen **the same saved foreground session** with the extension loaded and the same state directory. For example, replace `/path/to/session.jsonl` with the path from `/session`:
 
   ```sh
-  pi -e ./index.ts --model kimi-coding/k3-256k --tools delegate --session '/path/to/session.jsonl'
+  pi -e ./index.ts --model kimi-coding/k3-256k --tools delegate,task_status --session '/path/to/session.jsonl'
   ```
 
 - Alternatively, pass `--resume` instead of `--session` and pick the saved session, or use `/resume` inside Pi with the extension already loaded. `--continue` selects the latest session for the current directory, so use it only if that is the session you want. If you left the submitting branch, return to it with `/tree`. Do not start a new session, fork, or use `--no-session` if you intend to recover pending work.
@@ -47,7 +53,7 @@ These are model instructions, not slash commands. The model decides whether to c
 
 The extension requests `0700` when creating state and worker directories. It does not tighten existing permissions or encrypt the journal or transcripts. Use a private, user-owned location outside shared directories and a restrictive `umask` (for example, `077`) for new files. Task text, model outputs, and errors can be stored locally and sent to the configured provider. Keep state, sessions, and credentials out of Git.
 
-Workers run in the same Node process with separate Pi sessions, a worker-specific system prompt, and only the `delegate` tool. They do not load foreground history, tools, extensions, skills, or project context, and do not open their own credential store. They use the host registry with the selected provider model at worker session open; an `unknown` or virtual model cannot delegate through this adapter. This is model-context and tool isolation, not an OS or network security boundary. Pass all necessary context in the task and do not put secrets in it.
+Workers run in the same Node process with separate Pi sessions, a worker-specific system prompt, and only the `delegate` and `task_status` tools. They do not load foreground history, tools, extensions, skills, or project context, and do not open their own credential store. They use the host registry with the selected provider model at worker session open; an `unknown` or virtual model cannot delegate through this adapter. This is model-context and tool isolation, not an OS or network security boundary. Pass all necessary context in the task and do not put secrets in it.
 
 ## Recovery and limits
 
@@ -70,7 +76,7 @@ PI_CLI="$(command -v pi)" npm run test:all
 
 | Command | Coverage |
 | --- | --- |
-| `npm test` | `runtime/host-test.mjs` tests the real SDK foreground, worker isolation, branch delivery, restart deduplication, and the warning for an interrupted follow-up. `worker-spike/src/journal-test.mjs` checks SQLite recovery (including a killed writer and `needs_review`); `worker-spike/runtime/pool-test.mjs` checks the persistent pool. |
+| `npm test` | `runtime/host-test.mjs` tests the real SDK foreground, worker isolation, branch delivery, restart deduplication, and the warning for an interrupted follow-up. `worker-spike/src/journal-test.mjs` checks status scope, timestamps, legacy migration, and SQLite recovery (including a killed writer and `needs_review`); `worker-spike/runtime/pool-test.mjs` checks the persistent pool. |
 | `npm run test:spikes` | `integration/check.mjs`, `worker-spike/src/verify.mjs`, and `root-spike/smoke.mjs` exercise the original in-memory delegation spike via the local npm Pi 1.7.0 SDK. The runner enters `root-spike/` for its smoke test. |
 | `npm run test:cli -- "$(command -v pi)"` | `runtime/host-cli-test.mjs` runs the external Node CLI in RPC mode with a standalone copy of the extension and a loopback `kimi-coding/k3-256k` endpoint. Its optional `--shallow` skips the recursive path; the full regression does not use it. |
 | `npm run test:sigkill` | `worker-spike/runtime/sigkill-recovery-test.mjs` uses real SDK worker sessions and scripted responses. It checks recovery when Pi is killed after the child result is durable but before the parent resumes: restart must reopen the same parent transcript and consume the result without rerunning the child. |

@@ -6,7 +6,7 @@
   "scripts": {
     "test": "env -i PATH=\"$PATH\" node --test runtime/host-test.mjs worker-spike/src/journal-test.mjs worker-spike/runtime/pool-test.mjs",
     "test:spikes": "sdk_pi=\"$PWD/node_modules/.bin/pi\"; env -i PATH=\"$PATH\" node integration/check.mjs \"$sdk_pi\" && env -i PATH=\"$PATH\" node worker-spike/src/verify.mjs \"$sdk_pi\" && (cd root-spike && env -i PATH=\"$PATH\" node smoke.mjs \"$sdk_pi\")",
-    "test:cli": "env -i PATH=\"$PATH\" node runtime/host-cli-test.mjs",
+    "test:cli": "env -i PATH=\"$PATH\" node runtime/test-cli.mjs",
     "test:sigkill": "env -i PATH=\"$PATH\" node --test --test-timeout=30000 worker-spike/runtime/sigkill-recovery-test.mjs",
     "test:all": ": \"${PI_CLI:?Set PI_CLI to the absolute path to your Node Pi 1.8.0 CLI}\" && npm test && npm run test:spikes && npm run test:cli -- \"$PI_CLI\" && npm run test:sigkill"
   },

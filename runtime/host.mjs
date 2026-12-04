@@ -21,17 +21,37 @@ export function createHost(pi) {
 
   function review(host, branch) {
     const pending = new Map();
-    let turn;
+    const requests = new Map();
+    let turn, reply;
     for (const entry of branch) {
+      const { message } = entry;
       if (ours(host, entry)) {
         pending.set(entry.id, entry);
         turn = entry.id;
-      } else if (entry.type === "custom_message" || entry.message?.role === "user") {
-        turn = undefined; // A later prompt is not evidence that the automatic follow-up finished.
-      } else if (turn && entry.message?.role === "assistant" && entry.message.stopReason === "stop" &&
-        entry.message.content.some((part) => part.type === "text" && part.text.trim())) {
-        pending.delete(turn);
-        turn = undefined;
+        reply = undefined;
+      } else if (entry.type === "custom_message" || message?.role === "user") {
+        turn = reply = undefined; // A later prompt is not evidence that the automatic follow-up finished.
+      } else if (!turn) {
+        continue;
+      } else if (message?.role === "assistant") {
+        requests.clear();
+        reply = message.stopReason === "stop" || message.stopReason === "toolUse" ? entry : undefined;
+        if (message.stopReason === "stop" && message.content.some((part) => part.type === "text" && part.text.trim())) {
+          pending.delete(turn);
+          turn = reply = undefined;
+        }
+      } else if (reply && entry.type === "custom" && entry.customType === REQUEST && entry.data?.owner === host.owner) {
+        requests.set(entry.data.key, entry.data.task);
+      } else if (reply && message?.role === "toolResult" && message.toolName === "delegate" && message.isError === false) {
+        const id = message.details?.id;
+        // Intent alone is not enough: the same reply must have returned a complete acceptance receipt.
+        if (typeof id === "string" && id.trim() && message.content?.some((part) =>
+          part.type === "text" && part.text === `Task accepted: ${id}`) && reply.message.content.some((part) =>
+          part.type === "toolCall" && part.name === "delegate" && part.id === message.toolCallId &&
+          typeof part.arguments?.task === "string" && requests.get(`${reply.id}:${part.id}`) === part.arguments.task.trim())) {
+          pending.delete(turn);
+          turn = reply = undefined;
+        }
       }
     }
     const { ctx, treeResult } = host;
@@ -112,10 +132,15 @@ export function createHost(pi) {
         const seen = delivered(host);
         for (const entry of ctx.sessionManager.getEntries()) {
           if (entry.type !== "custom" || entry.data?.owner !== scope) continue;
-          if (entry.customType === REQUEST && !seen.has(entry.data.key)) {
+          if (entry.customType === REQUEST) {
             const { key, task } = entry.data;
-            const { id } = host.pool.submit({ key, task });
-            host.requests.set(key, { id, anchor: entry.id });
+            if (seen.has(key)) {
+              const row = host.pool.byKey(key);
+              if (row?.task === task) host.requests.set(key, { id: row.id, anchor: entry.id });
+            } else {
+              const { id } = host.pool.submit({ key, task });
+              host.requests.set(key, { id, anchor: entry.id });
+            }
           } else if (entry.customType === ANCHOR) {
             for (const key of entry.data.keys) {
               const request = host.requests.get(key);
@@ -189,6 +214,17 @@ export function createHost(pi) {
       host.requests.set(key, { id, anchor });
       wake(ctx);
       return id;
+    },
+    status(ctx, input) {
+      const host = active;
+      if (!host || host.owner !== owner(ctx)) throw new Error("No status access for this foreground session");
+      if (!input || typeof input !== "object" || Array.isArray(input) || Object.keys(input).some(key => !["taskId", "runId", "tree"].includes(key)) ||
+        (input.taskId !== undefined && typeof input.taskId !== "string") || (input.runId !== undefined && typeof input.runId !== "string") ||
+        (input.tree !== undefined && typeof input.tree !== "boolean")) throw new TypeError("Invalid task_status input");
+      const rootIds = [...host.requests.values()].map(request => request.id);
+      const rows = host.pool.status({ rootIds, runId: input.runId, tree: input.tree === true });
+      if (input.runId !== undefined && !rows.length) throw new Error("Unknown or unauthorized runId");
+      return input.taskId === undefined ? rows : rows.filter(row => row.taskId === input.taskId);
     },
   };
 }

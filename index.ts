@@ -1,6 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createHost } from "./runtime/host.mjs";
-import { delegateTool, hasModelStream } from "./runtime/host-node.mjs";
+import { delegateTool, hasModelStream, taskStatusTool } from "./runtime/host-node.mjs";
 
 export default function (pi: ExtensionAPI) {
   const host = createHost(pi);
@@ -16,7 +16,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("before_agent_start", (event, ctx) => {
     host.started(event, ctx);
     return {
-      systemPrompt: `${event.systemPrompt}\n\nAnswer directly when you can. For a separate task that can run in the background, call delegate with a self-contained task and stop after the receipt. When the task result arrives, use it to answer the original request; do not delegate again just to fetch the result.`,
+      systemPrompt: `${event.systemPrompt}\n\nAnswer ordinary requests directly when you can. For an explicitly multi-step request delegated to background work, preserve the remaining requested steps and the user's stopping condition in the task, and continue those steps after the result arrives before giving the final answer. Use task_status for progress; do not claim foreground delivery unless you have evidence.`,
     };
   });
 
@@ -28,6 +28,11 @@ export default function (pi: ExtensionAPI) {
       const id = host.submit(ctx, callId, task);
       // The tool result is the acknowledgement; the result event starts a new turn.
       return { content: [{ type: "text", text: `Task accepted: ${id}` }], details: { id }, terminate: true };
+    },
+  });
+  pi.registerTool({ ...taskStatusTool, description: "Read task and authorized descendant status without waking or changing workers.",
+    execute(_callId, input, _signal, _update, ctx: ExtensionContext) {
+      return { content: [{ type: "text", text: JSON.stringify(host.status(ctx, input)) }] };
     },
   });
 }

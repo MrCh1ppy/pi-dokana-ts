@@ -24,7 +24,7 @@ const textOf = ({ content } = {}) => typeof content === "string" ? content : (co
 
 function responseFor({ messages, tools, model: modelId }) {
   assert.equal(modelId, model);
-  assert.deepEqual(tools.map((tool) => tool.function.name), ["delegate"]);
+  assert.deepEqual(tools.map((tool) => tool.function.name), ["delegate", "task_status"]);
   const user = messages.findLast(({ role }) => role === "user");
   const text = textOf(user);
   const calls = (task) => ({ tool_calls: [{ index: 0, id: `call_${stages.length}`, type: "function", function: {
@@ -87,7 +87,7 @@ async function rpc(name, args, action) {
     baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: "openai-completions", apiKey: "local-test-placeholder",
     models: [{ id: model, name: "Loopback probe", contextWindow: 262144, maxTokens: 512 }],
   } } }));
-  const child = spawn(pi, ["--mode", "rpc", "--no-extensions", "--tools", "delegate", "--no-skills", "--no-prompt-templates",
+  const child = spawn(pi, ["--mode", "rpc", "--no-extensions", "--tools", "delegate,task_status", "--no-skills", "--no-prompt-templates",
     "-e", entry, "-e", probe, ...args], {
     cwd, env: { PATH: process.env.PATH, HOME: cwd, TMPDIR: cwd, PI_CODING_AGENT_DIR: agent,
       PI_DOKANA_STATE_DIR: state, PI_OFFLINE: "1", JITI_FS_CACHE: "0" },
@@ -146,10 +146,10 @@ try {
   }`);
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
-  const checkTools = async ({ response, wait }) => {
+  const checkTools = async ({ response, wait }, expected = ["delegate", "task_status"]) => {
     await response("tools", "prompt", { message: "/dokana-probe" });
     const event = await wait((event) => event.entry?.customType === "dokana-probe:tools", "registered tools");
-    assert.deepEqual(event.entry.data.tools, ["delegate"]);
+    assert.deepEqual(event.entry.data.tools, expected);
     assert.ok(event.entry.data.node && !event.entry.data.bun, JSON.stringify(event.entry.data));
   };
   await rpc("no-model", [], async (rpc) => {
