@@ -16,3 +16,7 @@ auth.json.*
 .pi-smoke/
 .pi-smoke-*/
 evidence/
+.pi-dokana/
+*.sqlite
+*.sqlite-*
+*.tgz
