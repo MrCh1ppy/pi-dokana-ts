@@ -1,6 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createHost } from "./runtime/host.mjs";
 import { delegateTool, hasModelStream, taskStatusTool } from "./runtime/host-node.mjs";
+import { jester } from "./runtime/roles.mjs";
 
 export default function (pi: ExtensionAPI) {
   const host = createHost(pi);
@@ -16,21 +17,21 @@ export default function (pi: ExtensionAPI) {
   pi.on("before_agent_start", (event, ctx) => {
     host.started(event, ctx);
     return {
-      systemPrompt: `${event.systemPrompt}\n\nAnswer ordinary requests directly when you can. For an explicitly multi-step request delegated to background work, preserve the remaining requested steps and the user's stopping condition in the task, and continue those steps after the result arrives before giving the final answer. Use task_status for progress; do not claim foreground delivery unless you have evidence.`,
+      systemPrompt: `${event.systemPrompt}\n\n${jester.prompt}`,
     };
   });
 
-  pi.registerTool({
+  if (jester.tools.includes(delegateTool.name)) pi.registerTool({
     ...delegateTool,
-    description: "Start a separate task in the background and return its receipt immediately.",
-    async execute(callId, { task }, _signal, _update, ctx: ExtensionContext) {
+    description: `Assign a background task and return its receipt immediately. Allowed roles: ${jester.allowlist.join(", ")}.`,
+    async execute(callId, input, _signal, _update, ctx: ExtensionContext) {
       if (!hasModelStream(ctx)) throw new Error("Delegation requires a selected provider model with a model registry stream");
-      const id = host.submit(ctx, callId, task);
+      const id = host.submit(ctx, callId, input);
       // The tool result is the acknowledgement; the result event starts a new turn.
       return { content: [{ type: "text", text: `Task accepted: ${id}` }], details: { id }, terminate: true };
     },
   });
-  pi.registerTool({ ...taskStatusTool, description: "Read task and authorized descendant status without waking or changing workers.",
+  if (jester.tools.includes(taskStatusTool.name)) pi.registerTool({ ...taskStatusTool, description: "Read task and authorized descendant status without waking or changing workers.",
     execute(_callId, input, _signal, _update, ctx: ExtensionContext) {
       return { content: [{ type: "text", text: JSON.stringify(host.status(ctx, input)) }] };
     },

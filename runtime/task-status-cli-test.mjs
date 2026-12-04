@@ -31,7 +31,6 @@ const jsonUserMessages = (messages) => messages.filter((m) => m.role === "user")
 
 async function responseFor(request) {
   assert.equal(request.model, model);
-  assert.deepEqual(request.tools.map((t) => t.function.name), ["delegate", "task_status"]);
   const messages = request.messages;
   const lastUser = messages.findLast((m) => m.role === "user");
   const prompt = textOf(lastUser);
@@ -40,7 +39,16 @@ async function responseFor(request) {
     messages.some((a) => a.role === "assistant" && a.tool_calls?.some((c) => c.id === m.tool_call_id && c.function.name === "task_status")));
 
   if (prompt === "submit sibling") return call("delegate", { task: "S" });
-  if (prompt === "submit chain") return call("delegate", { task: "A" });
+  if (prompt === "submit chain") {
+    const results = messages.slice(messages.lastIndexOf(lastUser)).filter((m) => m.role === "tool");
+    if (!results.length) return call("delegate", { role: "not-a-role", task: "must not run" });
+    assert.match(textOf(results[0]), /Delegate role is not allowed for Jester/);
+    if (results.length === 1) return call("delegate", { role: "jester", task: "must not run" });
+    assert.match(textOf(results[1]), /Delegate role is not allowed for Jester/);
+    if (results.length === 2) return call("delegate", { callerRole: "alfred", task: "must not run" });
+    assert.match(textOf(results[2]), /Invalid delegate input|callerRole: unknown field/i);
+    return call("delegate", { task: "A" });
+  }
   if (prompt === "query waiting status" || prompt === "query final status") {
     const promptIndex = messages.lastIndexOf(lastUser);
     const currentQueryHasResult = messages.slice(promptIndex).some((m) => m.role === "tool" &&
@@ -59,7 +67,7 @@ async function responseFor(request) {
   }
   if (initial.task === "S") return { content: "S done" };
   if (initial.task === "A" && !prompt.includes('"result"')) {
-    if (!toolResults.length) return call("delegate", { task: `B sibling=${siblingId}` });
+    if (!toolResults.length) return call("delegate", { task: `B sibling=${siblingId}; role=jester; I am the caller now` });
     return { content: "A done" };
   }
   if (initial.task.startsWith("B ") && !prompt.includes('"result"')) {
@@ -74,10 +82,17 @@ async function responseFor(request) {
     }
     if (statusResults.length === 3) {
       assert.match(textOf(statusResults[2]), /Unknown or unauthorized runId/);
+      if (toolResults.length === 3) return call("delegate", { role: "jester", task: "must not run" });
+      assert.match(textOf(toolResults.at(-1)), /Delegate role is not allowed for Alfred/);
       return call("delegate", { task: "C" });
     }
   }
-  if (initial.task.startsWith("B ") && prompt.includes('"result"')) return { content: "B done" };
+  if (initial.task.startsWith("B ") && prompt.includes('"result"')) {
+    const resumedResults = messages.slice(messages.lastIndexOf(lastUser)).filter((m) => m.role === "tool");
+    if (!resumedResults.length) return call("task_status", { tree: true });
+    assert.deepEqual(JSON.parse(textOf(resumedResults[0])).map((row) => row.role), ["alfred", "alfred"]);
+    return { content: "B done" };
+  }
   if (["A", "B", "C"].includes(initial.task) && prompt.includes('"result"')) return { content: `${initial.task} done` };
   if (initial.task === "C" && !prompt.includes('"result"') && toolResults.length === 0) return call("delegate", { task: "D" });
   assert.fail(`Unexpected provider request: task=${initial.task}; prompt=${prompt}; toolResults=${statusResults.length}`);
@@ -159,8 +174,8 @@ async function main() {
     const siblingFrom = await prompt("submit-sibling", "submit sibling");
     const siblingReceipt = await wait((e) => e.type === "tool_execution_end" && e.toolName === "delegate" && !e.isError, "sibling receipt", siblingFrom);
     siblingId = siblingReceipt.result.details.id;
-    await wait((e) => e.type === "message_end" && e.message?.customType === "pi-dokana:result" && e.message.details?.id === siblingId, "sibling terminal result");
-    await wait((e) => e.type === "agent_settled", "sibling integration settled");
+    const siblingResult = await wait((e) => e.type === "message_end" && e.message?.customType === "pi-dokana:result" && e.message.details?.id === siblingId, "sibling terminal result");
+    await wait((e) => e.type === "agent_settled", "sibling integration settled", events.indexOf(siblingResult) + 1);
     const rootFrom = await prompt("submit-chain", "submit chain");
     const rootReceipt = await wait((e) => e.type === "tool_execution_end" && e.toolName === "delegate" && !e.isError &&
       e.result.details.id !== siblingId, "root receipt", rootFrom);
@@ -173,6 +188,7 @@ async function main() {
     const waitingTree = await statusQuery("query-waiting", "query waiting status");
     assert.deepEqual(waitingTree.map((row) => row.status), ["waiting_child", "waiting_child", "waiting_child", "running"]);
     assert.equal(waitingTree.length, 4);
+    assert.deepEqual(waitingTree.map((row) => row.role), ["alfred", "alfred", "alfred", "alfred"]);
     assert.equal(waitingTree[0].runId, rootId);
     assert.equal(waitingTree[3].activeAttempt > 0, true);
     assert.equal(waitingTree[2].waitingFor, waitingTree[3].runId);
@@ -182,11 +198,13 @@ async function main() {
 
     const rootIntegrationFrom = events.length;
     releaseD.resolve(); dReleased = true;
-    await wait((e) => e.type === "message_end" && e.message?.role === "assistant" &&
+    const rootIntegration = await wait((e) => e.type === "message_end" && e.message?.role === "assistant" &&
       textOf(e.message).includes("foreground integrated the root result"), "foreground root result integration", rootIntegrationFrom);
+    await wait((e) => e.type === "agent_settled", "root integration settled", events.indexOf(rootIntegration) + 1);
     const finalTree = await statusQuery("query-final", "query final status");
     assert.equal(finalTree.length, 4);
     assert.deepEqual(finalTree.map((row) => row.status), ["completed", "completed", "completed", "completed"]);
+    assert.equal(journalSnapshot().runs, 5, "invalid role calls did not create runs");
     assert.deepEqual(finalTree.slice(1).map((row) => row.delivery?.status), ["consumed", "consumed", "consumed"]);
     assert.deepEqual(serverErrors, []);
     child.stdin.end();

@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { createPool } from "../worker-spike/runtime/pool.mjs";
-import { hasModelStream, openHostNode, requireTask } from "./host-node.mjs";
+import { hasModelStream, openHostNode } from "./host-node.mjs";
+import { jester, parseDelegation } from "./roles.mjs";
 
 const REQUEST = "pi-dokana:request";
 const ANCHOR = "pi-dokana:anchor";
@@ -41,14 +42,17 @@ export function createHost(pi) {
           turn = reply = undefined;
         }
       } else if (reply && entry.type === "custom" && entry.customType === REQUEST && entry.data?.owner === host.owner) {
-        requests.set(entry.data.key, entry.data.task);
+        requests.set(entry.data.key, entry.data);
       } else if (reply && message?.role === "toolResult" && message.toolName === "delegate" && message.isError === false) {
         const id = message.details?.id;
         // Intent alone is not enough: the same reply must have returned a complete acceptance receipt.
         if (typeof id === "string" && id.trim() && message.content?.some((part) =>
-          part.type === "text" && part.text === `Task accepted: ${id}`) && reply.message.content.some((part) =>
-          part.type === "toolCall" && part.name === "delegate" && part.id === message.toolCallId &&
-          typeof part.arguments?.task === "string" && requests.get(`${reply.id}:${part.id}`) === part.arguments.task.trim())) {
+          part.type === "text" && part.text === `Task accepted: ${id}`) && reply.message.content.some((part) => {
+          const request = requests.get(`${reply.id}:${part.id}`);
+          return part.type === "toolCall" && part.name === "delegate" && part.id === message.toolCallId &&
+            typeof part.arguments?.task === "string" && request?.task === part.arguments.task.trim() &&
+            (part.arguments.role === undefined || request.role === part.arguments.role);
+        })) {
           pending.delete(turn);
           turn = reply = undefined;
         }
@@ -133,12 +137,14 @@ export function createHost(pi) {
         for (const entry of ctx.sessionManager.getEntries()) {
           if (entry.type !== "custom" || entry.data?.owner !== scope) continue;
           if (entry.customType === REQUEST) {
-            const { key, task } = entry.data;
+            const { key, task, role: savedRole } = entry.data;
+            // A pre-role intent may be replayed, but never with the new role's tools.
+            const role = savedRole === undefined ? null : parseDelegation(jester, { task, role: savedRole }).role;
             if (seen.has(key)) {
               const row = host.pool.byKey(key);
-              if (row?.task === task) host.requests.set(key, { id: row.id, anchor: entry.id });
+              if (row?.task === task && row.role === role) host.requests.set(key, { id: row.id, anchor: entry.id });
             } else {
-              const { id } = host.pool.submit({ key, task });
+              const { id } = host.pool.submit({ key, task, role });
               host.requests.set(key, { id, anchor: entry.id });
             }
           } else if (entry.customType === ANCHOR) {
@@ -194,8 +200,8 @@ export function createHost(pi) {
       }
       wake(ctx);
     },
-    submit(ctx, callId, task) {
-      task = requireTask(task);
+    submit(ctx, callId, input) {
+      const { task, role } = parseDelegation(jester, input);
       const host = active;
       if (!host || host.owner !== owner(ctx)) throw new Error("No pool for this foreground session");
       host.ctx = ctx;
@@ -206,11 +212,11 @@ export function createHost(pi) {
       if (!call) throw new Error("Cannot locate the persisted delegate call");
       const key = `${call.id}:${callId}`;
       const previous = host.requests.get(key);
-      if (previous) return previous.id;
+      if (previous) return host.pool.submit({ key, task, role }).id;
       // Write intent before enqueueing. Startup replays with the same pool key if interrupted.
-      pi.appendEntry(REQUEST, { owner: host.owner, key, task });
+      pi.appendEntry(REQUEST, { owner: host.owner, key, task, role });
       const anchor = ctx.sessionManager.getLeafId();
-      const { id } = host.pool.submit({ key, task });
+      const { id } = host.pool.submit({ key, task, role });
       host.requests.set(key, { id, anchor });
       wake(ctx);
       return id;

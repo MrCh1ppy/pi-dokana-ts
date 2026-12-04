@@ -12,17 +12,18 @@ export class Journal {
     try {
       this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
       CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY, task TEXT NOT NULL, created_at TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id), parent_id TEXT REFERENCES runs(id), delegate_key TEXT, session_file TEXT, state TEXT NOT NULL, result TEXT, error TEXT, UNIQUE(parent_id, delegate_key));
+      CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id), parent_id TEXT REFERENCES runs(id), delegate_key TEXT, session_file TEXT, state TEXT NOT NULL, result TEXT, error TEXT, role TEXT, UNIQUE(parent_id, delegate_key));
       CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL REFERENCES runs(id), kind TEXT NOT NULL, payload TEXT NOT NULL, at TEXT);
       CREATE TABLE IF NOT EXISTS waits(parent_id TEXT PRIMARY KEY REFERENCES runs(id), child_id TEXT NOT NULL UNIQUE REFERENCES runs(id));
       CREATE TABLE IF NOT EXISTS deliveries(child_id TEXT PRIMARY KEY REFERENCES runs(id), parent_id TEXT NOT NULL REFERENCES runs(id), event TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS owner(id INTEGER PRIMARY KEY CHECK(id=1), token TEXT NOT NULL, pid INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS root_keys(key TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id));`);
       const hasColumn=(table,name)=>this.db.prepare(`PRAGMA table_info(${table})`).all().some(col=>col.name===name);
-      if(!hasColumn("runs","error") || !hasColumn("events","at")) this.transaction(() => {
+      if(!hasColumn("runs","error") || !hasColumn("events","at") || !hasColumn("runs","role")) this.transaction(() => {
         // Recheck under the writer lock. Leave historical rows (and their unknown times) intact.
         if(!hasColumn("runs","error")) this.db.exec("ALTER TABLE runs ADD COLUMN error TEXT");
         if(!hasColumn("events","at")) this.db.exec("ALTER TABLE events ADD COLUMN at TEXT");
+        if(!hasColumn("runs","role")) this.db.exec("ALTER TABLE runs ADD COLUMN role TEXT");
       });
     } catch(error) { this.db.close(); throw error; }
   }
@@ -30,8 +31,8 @@ export class Journal {
   acquire(token) { return this.transaction(() => { const old=this.db.prepare("SELECT pid FROM owner WHERE id=1").get(); if(old){ let alive=true; try{process.kill(old.pid,0);}catch(e){if(e.code==="ESRCH")alive=false;else throw e;} if(alive)throw new Error("Pool already owned"); this.db.prepare("DELETE FROM owner WHERE id=1").run(); } this.db.prepare("INSERT INTO owner VALUES(1,?,?)").run(token,process.pid); }); }
   release(token) { this.db.prepare("DELETE FROM owner WHERE id=1 AND token=?").run(token); }
   createTask(task,id=randomUUID()) { this.db.prepare("INSERT INTO tasks VALUES(?,?,?)").run(id,task,new Date().toISOString()); return id; }
-  createRun(taskId,{id=randomUUID(),parentId=null,delegateKey=null}={}) { this.db.prepare("INSERT INTO runs(id,task_id,parent_id,delegate_key,state) VALUES(?,?,?,?,'queued')").run(id,taskId,parentId,delegateKey); return id; }
-  dispatch(task, { key, id=randomUUID(), taskId=randomUUID() }={}) {
+  createRun(taskId,{id=randomUUID(),parentId=null,delegateKey=null,role=null}={}) { this.db.prepare("INSERT INTO runs(id,task_id,parent_id,delegate_key,role,state) VALUES(?,?,?,?,?,'queued')").run(id,taskId,parentId,delegateKey,role); return id; }
+  dispatch(task, { key, id=randomUUID(), taskId=randomUUID(), role=null }={}) {
     if(typeof key!=="string" || !key.trim()) throw new TypeError("stable key is required");
     if(typeof task!=="string" || !task.trim()) throw new TypeError("task is required");
     return this.transaction(() => {
@@ -39,28 +40,30 @@ export class Journal {
       if(priorId!==undefined) {
         const prior=this.get(priorId);
         if(prior.task!==task) throw new Error("Root key already used with a different task");
+        if(prior.role!==role) throw new Error("Root key already used with a different role");
         return {id:prior.id,state:prior.state,created:false};
       }
       this.createTask(task,taskId);
-      this.createRun(taskId,{id});
+      this.createRun(taskId,{id,role});
       this.db.prepare("INSERT INTO root_keys VALUES(?,?)").run(key,id);
       this.event(id,"queued");
       return {id,state:"queued",created:true};
     });
   }
-  delegate(parent,key,task,attemptId) {
+  delegate(parent,key,task,attemptId,role=null) {
     if(typeof key!=="string" || !key.trim()) throw new Error("A stable delegate key is required");
     if(typeof task!=="string" || !task.trim()) throw new Error("A non-empty task is required");
     return this.transaction(() => {
-      const prior=this.db.prepare("SELECT runs.id,tasks.task FROM runs JOIN tasks ON tasks.id=runs.task_id WHERE parent_id=? AND delegate_key=?").get(parent,key);
+      const prior=this.db.prepare("SELECT runs.id,runs.role,tasks.task FROM runs JOIN tasks ON tasks.id=runs.task_id WHERE parent_id=? AND delegate_key=?").get(parent,key);
       if(prior) {
         if(prior.task!==task) throw new Error("Delegate key already used with a different task");
+        if(prior.role!==role) throw new Error("Delegate key already used with a different role");
         return {id:prior.id,created:false};
       }
       if(this.child(parent)) throw new Error("Parent already has an outstanding child");
       const active=this.db.prepare("SELECT seq FROM events WHERE run_id=? AND kind='attempt_started' ORDER BY seq DESC LIMIT 1").get(parent);
       if(this.get(parent)?.state!=="running" || !active || active.seq!==attemptId) throw new Error("Delegate requires the active parent turn");
-      const id=this.createRun(this.createTask(task),{parentId:parent,delegateKey:key});
+      const id=this.createRun(this.createTask(task),{parentId:parent,delegateKey:key,role});
       this.db.prepare("INSERT INTO waits VALUES(?,?)").run(parent,id);
       this.db.prepare("UPDATE runs SET state='waiting_child' WHERE id=?").run(parent);
       this.event(parent,"waiting_child",{childId:id,attemptId});
@@ -110,7 +113,7 @@ export class Journal {
           UNION SELECT r.id FROM runs r JOIN selected s ON r.parent_id=s.id
             WHERE :tree AND r.id IS NOT :scope
         )
-        SELECT r.id,r.task_id,r.parent_id,r.state,t.created_at FROM selected s
+        SELECT r.id,r.task_id,r.parent_id,r.role,r.state,t.created_at FROM selected s
         JOIN runs r ON r.id=s.id JOIN tasks t ON t.id=r.task_id ORDER BY t.created_at,r.rowid`)
         .all({rootIds:JSON.stringify(rootIds),runId,scope:scopeRunId,tree:Number(tree)});
       const recentEvents=this.db.prepare("SELECT seq,kind,payload,at FROM events WHERE run_id=? ORDER BY seq DESC LIMIT 10");
@@ -123,7 +126,7 @@ export class Journal {
         const events=recentEvents.all(row.id).reverse().map(({seq,kind,payload,at})=>({seq:Number(seq),kind,payload:JSON.parse(payload),at}));
         const attempt=row.state==="running" ? lastAttempt.get(row.id) : undefined;
         const delivery=deliveryState.get(row.id);
-        return {taskId:row.task_id,runId:row.id,parentId:row.parent_id,status:row.state,createdAt:row.created_at,updatedAt:events.at(-1)?.at??null,
+        return {taskId:row.task_id,runId:row.id,parentId:row.parent_id,role:row.role,status:row.state,createdAt:row.created_at,updatedAt:events.at(-1)?.at??null,
           waitingFor:wait.get(row.id)?.child_id??null,activeAttempt:attempt?Number(attempt.seq):null,
           delivery:delivery?{parentId:delivery.parent_id,status:delivery.pending?"pending":"consumed"}:null,
           recentEvents:events,terminal:["completed","failed","cancelled","needs_review"].includes(row.state)};

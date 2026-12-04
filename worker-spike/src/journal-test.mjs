@@ -31,6 +31,7 @@ try {
  assert.equal(j.status({rootIds:[root],runId:"not-a-run",tree:true}).length,0);
  assert.deepEqual(j.delegate(root,"call-1","child",first.attemptId),{id:child,created:false});
  assert.throws(()=>j.delegate(root,"call-1","changed task",first.attemptId),/different task/);
+ assert.throws(()=>j.delegate(root,"call-1","child",first.attemptId,"different-policy"),/different role/);
  assert.throws(()=>j.delegate(root,"call-2","second child",first.attemptId),/outstanding child/);
  assert.equal(j.child(root).id,child);
  j.setSession(root,"/session/root.jsonl"); j.claim(child); j.event(child,"side_effect_started"); j.close();
@@ -126,6 +127,8 @@ try {
  assert.equal(j.rootByKey("legacy-key"),"r");
  const legacyStatus=runId=>j.status({rootIds:["r"],runId})[0];
  assert.equal(legacyStatus("r").status,"resuming");
+ assert.equal(legacyStatus("r").role,null);
+ assert.equal(legacyStatus("c").role,null);
  assert.equal(legacyStatus("c").createdAt,oldTime);
  assert.equal(legacyStatus("c").updatedAt,null);
  assert.deepEqual(legacyStatus("c").recentEvents,[{seq:1,kind:"completed",payload:{result:"legacy result"},at:null}]);
@@ -186,6 +189,7 @@ try {
  const retry=j.dispatch("interrupted",{key:"window",id:"retry",taskId:"retry-task"});
  assert.deepEqual(j.dispatch("interrupted",{key:"window"}),{id:retry.id,state:"queued",created:false});
  assert.throws(()=>j.dispatch("changed",{key:"window"}),/different task/);
+ assert.throws(()=>j.dispatch("interrupted",{key:"window",role:"different-policy"}),/different role/);
  const committed=j.db.prepare(`SELECT t.task, e.kind FROM root_keys k JOIN runs r ON r.id=k.run_id
    JOIN tasks t ON t.id=r.task_id JOIN events e ON e.run_id=r.id WHERE k.key=?`).get("window");
  assert.deepEqual({...committed},{task:"interrupted",kind:"queued"});

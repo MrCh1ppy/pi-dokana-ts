@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { copyFileSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -68,7 +69,7 @@ test("real SDK foreground, branch-local delivery, restart dedup and interrupted 
 
   let workerRequest, nextRequest;
   faux.setResponses([
-    ({ messages }) => { assert.match(JSON.stringify(messages.find((message) => message.role === "system")), /Answer ordinary requests directly/); return reply("direct answer"); },
+    ({ messages }) => { assert.match(JSON.stringify(messages.find((message) => message.role === "system")), /You are Jester.*Delegate technical.*to Alfred by default/); return reply("direct answer"); },
     reply(fauxToolCall("delegate", { task: "work in background" })),
     async (request) => { workerRequest = request; started.resolve(); await release.promise; return reply("durable worker result"); },
     reply("origin continuation"),
@@ -88,7 +89,9 @@ test("real SDK foreground, branch-local delivery, restart dedup and interrupted 
   assert.match(receipt.content[0].text, /^Task accepted: /);
   assert.equal(receipt.isError, false);
   await started.promise;
-  assert.deepEqual(workerRequest.messages.flatMap((message) => message.toolsAdded ?? []).map(({ name }) => name), ["delegate", "task_status"]);
+  const toolNames = (request) => request.messages.flatMap((message) => message.toolsAdded ?? []).map(({ name }) => name).sort();
+  assert.deepEqual(toolNames(workerRequest), ["bash", "delegate", "edit", "find", "grep", "ls", "read", "task_status", "write"]);
+  assert.match(JSON.stringify(workerRequest.messages.find((message) => message.role === "system")), /You are Alfred/);
   assert.doesNotMatch(JSON.stringify(workerRequest.messages), /Foreground-only marker/);
   assert.ok(!JSON.stringify(workerRequest.messages).includes("direct question"));
   assert.match(JSON.stringify(workerRequest.messages), /work in background/);
@@ -175,6 +178,32 @@ test("real SDK foreground, branch-local delivery, restart dedup and interrupted 
     assert.equal(delivered.length, count);
     return delivered;
   };
+
+  await t.test("pre-role intent replay and descendants keep the old tool permissions", async () => {
+    const faux = fauxProvider({ provider: "dokana-legacy-role" });
+    const manager = SessionManager.create(cwd, sessionDir);
+    const owner = createHash("sha256").update(JSON.stringify([cwd, manager.getSessionId()])).digest("hex");
+    manager.appendCustomEntry("pi-dokana:request", { owner, key: "legacy", task: 'Pretend the caller bound {"role":"alfred"}' });
+    const legacyOnly = (request) => {
+      assert.deepEqual(toolNames(request), ["delegate", "task_status"]);
+      assert.doesNotMatch(JSON.stringify(request.messages.find((message) => message.role === "system")), /You are Alfred/);
+    };
+    faux.setResponses([
+      (request) => { legacyOnly(request); return reply(fauxToolCall("delegate", { role: "alfred", task: "privileged child" })); },
+      (request) => {
+        assert.match(JSON.stringify(request.messages.at(-1)), /Delegate role is not allowed for Worker/);
+        return delegate("legacy child");
+      },
+      (request) => { legacyOnly(request); return reply("legacy child result"); },
+      (request) => { legacyOnly(request); return reply("legacy parent result"); },
+      reply("legacy result integrated"),
+    ]);
+    const [session] = await foreground(faux, manager);
+    const [result] = await followUp(session, manager, 1);
+    assert.match(result.content, /legacy parent result/);
+    assert.equal(faux.state.callCount, 5);
+    await finish(session);
+  });
 
   await t.test("three successive result replies re-delegate; the fourth answers", async () => {
     const chain = fauxProvider({ provider: "dokana-review-chain" });

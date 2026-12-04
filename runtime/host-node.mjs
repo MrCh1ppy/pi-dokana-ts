@@ -2,10 +2,11 @@ import { lstatSync, mkdirSync } from "node:fs";
 import { dirname, extname, join } from "node:path";
 import { createAgentSession, createExtensionRuntime, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { parseDelegation, workerPolicy } from "./roles.mjs";
 
 export const delegateTool = {
   name: "delegate", label: "Delegate",
-  parameters: Type.Object({ task: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
+  parameters: Type.Object({ task: Type.String({ minLength: 1 }), role: Type.Optional(Type.String({ description: "Target role ID; omit if only one is allowed" })) }, { additionalProperties: false }),
 };
 
 export const taskStatusTool = {
@@ -13,17 +14,13 @@ export const taskStatusTool = {
   parameters: Type.Object({ taskId: Type.Optional(Type.String()), runId: Type.Optional(Type.String()), tree: Type.Optional(Type.Boolean()) }, { additionalProperties: false }),
 };
 
-export function requireTask(task) {
-  if (typeof task !== "string" || !task.trim()) throw new Error("delegate requires a non-empty task");
-  return task.trim();
-}
-
 const streamMethod = (registry) => typeof registry?.streamSimple === "function" ? registry.streamSimple : registry?.stream;
 export const hasModelStream = (ctx) => !!ctx?.model && !["unknown", "pi-virtual"].includes(ctx.model.api) &&
   typeof streamMethod(ctx.modelRegistry) === "function";
 
-export async function openHostNode({ cwd, stateDir, sessionFile, onEvent }, ctx) {
+export async function openHostNode({ cwd, stateDir, sessionFile, onEvent, role }, ctx) {
   if (!hasModelStream(ctx)) throw new Error("No foreground model stream available");
+  const policy = workerPolicy(role);
   const { model, modelRegistry } = ctx;
   const stream = streamMethod(modelRegistry).bind(modelRegistry);
   const sessions = join(stateDir, "nodes");
@@ -46,7 +43,7 @@ export async function openHostNode({ cwd, stateDir, sessionFile, onEvent }, ctx)
     getPrompts: () => ({ ...empty, prompts: [] }),
     getThemes: () => ({ ...empty, themes: [] }),
     getAgentsFiles: () => ({ agentsFiles: [] }),
-    getSystemPrompt: () => "Complete the assigned task. Preserve any explicitly requested remaining steps and stopping condition across delegation; continue those steps after child results before answering. Answer directly when appropriate, or delegate one self-contained child task at a time. Use task_status for progress.",
+    getSystemPrompt: () => policy.prompt,
     getSystemPromptSource: () => undefined,
     getAppendSystemPrompt: () => [],
     getAppendSystemPromptSources: () => [],
@@ -56,12 +53,13 @@ export async function openHostNode({ cwd, stateDir, sessionFile, onEvent }, ctx)
   const { session } = await createAgentSession({
     cwd, agentDir: stateDir, sessionManager, resourceLoader, modelRuntime, model, thinkingLevel: "off",
     settingsManager: SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false }, cacheWarming: "off" }),
-    tools: ["delegate", "task_status"],
+    tools: [...policy.tools],
     customTools: [{
       ...delegateTool,
-      description: "Queue one child task. Continue when the pool returns its result.",
-      async execute(callId, { task }) {
-        const receipt = await onEvent("delegate", { key: callId, task: requireTask(task) });
+      description: "Queue one child task. Continue when the pool returns its result." +
+        (policy.allowlist.length ? ` Allowed roles: ${policy.allowlist.join(", ")}.` : ""),
+      async execute(callId, input) {
+        const receipt = await onEvent("delegate", { key: callId, ...parseDelegation(policy, input) });
         return { content: [{ type: "text", text: JSON.stringify(receipt) }], details: receipt, terminate: true };
       }
     }, {
@@ -71,8 +69,7 @@ export async function openHostNode({ cwd, stateDir, sessionFile, onEvent }, ctx)
           const result = await onEvent("task_status", input);
           return { content: [{ type: "text", text: JSON.stringify(result) }] };
         },
-        }
-    ],
+    }].filter((tool) => policy.tools.includes(tool.name)),
   });
   return { restored, session: {
     sessionFile: session.sessionFile,

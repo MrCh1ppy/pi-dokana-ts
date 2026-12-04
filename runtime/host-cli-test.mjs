@@ -21,17 +21,21 @@ const shallow = process.argv[3] === "--shallow";
 const rootResult = shallow ? "root loopback result" : "root incorporated: child incorporated: grandchild leaf result";
 const stages = [], serverErrors = [];
 const textOf = ({ content } = {}) => typeof content === "string" ? content : (content ?? []).map(({ text }) => text).join("");
+const hostTools = ["bash", "delegate", "edit", "read", "task_status", "write"];
+const workerTools = ["bash", "delegate", "edit", "find", "grep", "ls", "read", "task_status", "write"];
 
 function responseFor({ messages, tools, model: modelId }) {
   assert.equal(modelId, model);
-  assert.deepEqual(tools.map((tool) => tool.function.name), ["delegate", "task_status"]);
   const user = messages.findLast(({ role }) => role === "user");
   const text = textOf(user);
-  const calls = (task) => ({ tool_calls: [{ index: 0, id: `call_${stages.length}`, type: "function", function: {
-    name: "delegate", arguments: JSON.stringify({ task }),
+  const foreground = !text.startsWith("{");
+  assert.deepEqual(tools.map((tool) => tool.function.name).sort(), foreground ? hostTools : workerTools);
+  assert.match(textOf(messages.find(({ role }) => role === "system")), foreground ? /You are Jester/ : /You are Alfred/);
+  const call = (name, args) => ({ tool_calls: [{ index: 0, id: `call_${stages.length}`, type: "function", function: {
+    name, arguments: JSON.stringify(args),
   } }] });
   if (text === "answer directly") { stages.push("direct"); return { content: "loopback direct answer" }; }
-  if (text === "call delegate now") { stages.push("foreground delegate"); return calls("root input"); }
+  if (text === "call delegate now") { stages.push("foreground delegate"); return call("delegate", { task: "root input", role: "alfred" }); }
   if (text.startsWith("Task ")) {
     stages.push("foreground integrates");
     assert.ok(text.endsWith(`completed:\n${rootResult}`), text);
@@ -43,14 +47,20 @@ function responseFor({ messages, tools, model: modelId }) {
   if (input.task === "root input" && !stages.includes("root")) {
     assert.equal(input.parentId, null);
     stages.push("root");
-    return shallow ? { content: rootResult } : calls("child input");
+    return shallow ? { content: rootResult } : call("delegate", { task: "child input" });
   }
   if (input.task === "child input" && !stages.includes("child")) {
     assert.equal(typeof input.parentId, "string");
     stages.push("child");
-    return calls("grandchild input");
+    return call("delegate", { task: "grandchild input", role: "alfred" });
   }
-  if (input.task === "grandchild input") { stages.push("grandchild"); return { content: "grandchild leaf result" }; }
+  if (input.task === "grandchild input") {
+    const read = messages.findLast(({ role }) => role === "tool");
+    if (!read) return call("read", { path: "fixture.txt" });
+    assert.match(textOf(read), /dokana scratch fixture/);
+    stages.push("grandchild");
+    return { content: "grandchild leaf result" };
+  }
   assert.ok(input.result, `Expected worker.event on resume, got ${text}`);
   const task = messages.find((message) => message.role === "user" && textOf(message).includes('"task"'));
   const initial = JSON.parse(textOf(task));
@@ -83,11 +93,12 @@ async function rpc(name, args, action) {
   const agent = join(cwd, "agent");
   const state = join(cwd, "state");
   mkdirSync(agent, { recursive: true });
+  writeFileSync(join(cwd, "fixture.txt"), "dokana scratch fixture\n");
   if (args.length) writeFileSync(join(agent, "models.json"), JSON.stringify({ providers: { [provider]: {
     baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: "openai-completions", apiKey: "local-test-placeholder",
     models: [{ id: model, name: "Loopback probe", contextWindow: 262144, maxTokens: 512 }],
   } } }));
-  const child = spawn(pi, ["--mode", "rpc", "--no-extensions", "--tools", "delegate,task_status", "--no-skills", "--no-prompt-templates",
+  const child = spawn(pi, ["--mode", "rpc", "--no-extensions", "--no-skills", "--no-prompt-templates",
     "-e", entry, "-e", probe, ...args], {
     cwd, env: { PATH: process.env.PATH, HOME: cwd, TMPDIR: cwd, PI_CODING_AGENT_DIR: agent,
       PI_DOKANA_STATE_DIR: state, PI_OFFLINE: "1", JITI_FS_CACHE: "0" },
@@ -134,7 +145,7 @@ async function rpc(name, args, action) {
 
 try {
   // Install nothing alongside the extension: prove the bundled Pi can supply the SDK itself.
-  for (const file of ["index.ts", "runtime/host.mjs", "runtime/host-node.mjs", "worker-spike/runtime/pool.mjs", "worker-spike/src/journal.mjs"]) {
+  for (const file of ["index.ts", "runtime/roles.mjs", "runtime/host.mjs", "runtime/host-node.mjs", "worker-spike/runtime/pool.mjs", "worker-spike/src/journal.mjs"]) {
     const target = join(extension, file);
     mkdirSync(dirname(target), { recursive: true });
     copyFileSync(join(repo, file), target);
@@ -146,10 +157,10 @@ try {
   }`);
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
-  const checkTools = async ({ response, wait }, expected = ["delegate", "task_status"]) => {
+  const checkTools = async ({ response, wait }) => {
     await response("tools", "prompt", { message: "/dokana-probe" });
     const event = await wait((event) => event.entry?.customType === "dokana-probe:tools", "registered tools");
-    assert.deepEqual(event.entry.data.tools, expected);
+    assert.deepEqual(event.entry.data.tools.sort(), hostTools);
     assert.ok(event.entry.data.node && !event.entry.data.bun, JSON.stringify(event.entry.data));
   };
   await rpc("no-model", [], async (rpc) => {
@@ -157,7 +168,7 @@ try {
     assert.ok(!model || model.api === "unknown", JSON.stringify(model));
     await checkTools(rpc);
   });
-  await rpc("loopback", ["--provider", provider, "--model", model], async (rpc) => {
+  await rpc("loopback", ["--model", `${provider}/${model}`], async (rpc) => {
     const { model: selected } = await rpc.response("state", "get_state");
     assert.equal(`${selected.provider}/${selected.id}`, `${provider}/${model}`);
     assert.equal(selected.baseUrl, `http://127.0.0.1:${server.address().port}/v1`);

@@ -23,7 +23,7 @@ export function createPool({ stateDir, cwd, openNode, onChange = () => {}, ...wo
       const row=journal.get(run.id);
       let node;
       try {
-        node=await openNode({ ...workerOptions, cwd, id:row.id, task:row.task,
+        node=await openNode({ ...workerOptions, cwd, id:row.id, task:row.task, role:row.role,
           sessionFile:row.session_file, onEvent:(kind,data)=>{
             if(kind==="task_status") {
               if(!data || typeof data!=="object" || Array.isArray(data) || Object.keys(data).some(k=>!["taskId","runId","tree"].includes(k)) ||
@@ -33,7 +33,7 @@ export function createPool({ stateDir, cwd, openNode, onChange = () => {}, ...wo
               return data.taskId===undefined?rows:rows.filter(r=>r.taskId===data.taskId);
             }
             if(kind!=="delegate") return;
-             const {id,created}=journal.delegate(row.id,data?.key,data?.task,attempt.attemptId);
+              const {id,created}=journal.delegate(row.id,data?.key,data?.task,attempt.attemptId,data?.role);
              if(created) notify(id);
              return {accepted:true,jobId:id,state:"queued"};
           }});
@@ -53,8 +53,8 @@ export function createPool({ stateDir, cwd, openNode, onChange = () => {}, ...wo
     }
   }
   return {
-    submit({key,task}) { if(closed) throw new Error("Pool is closed");
-       const {id,state,created}=journal.dispatch(task,{key});
+    submit({key,task,role}) { if(closed) throw new Error("Pool is closed");
+       const {id,state,created}=journal.dispatch(task,{key,role});
        if(created) { notify(id); enqueue(); }
        return {id,state}; },
     start() { if(closed)throw new Error("Pool is closed"); if(!started){started=true; enqueue();} return pumping ?? Promise.resolve(); },

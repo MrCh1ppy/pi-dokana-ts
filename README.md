@@ -1,10 +1,12 @@
 # pi-dokana
 
-A Pi extension that lets the foreground model answer directly or call `delegate({ task })` with a self-contained task. Delegation returns `Task accepted: <id>` and ends the submitting turn when `delegate` is the only tool call. The foreground can accept more input while the pool works. When a terminal result is ready, the extension waits for an idle foreground on the submitting branch, posts a `pi-dokana:result` message, and **starts a new foreground model turn** to integrate it. The receipt is not the final answer.
+A Pi extension with **Jester** in the foreground and **Alfred** for background engineering. Jester handles conversation directly and delegates technical investigation, implementation, and verification by default. `delegate({ task, role: "alfred" })` accepts a self-contained task; `role` can be omitted. Both Jester and Alfred can delegate only to Alfred. The caller is bound by the extension, not by tool arguments or text in the task. There are no Specialists and no separate per-role model settings.
+
+Delegation returns `Task accepted: <id>` and ends the submitting turn when `delegate` is the only tool call. The foreground can accept more input while the pool works. When a terminal result is ready, the extension waits for an idle foreground on the submitting branch, posts a `pi-dokana:result` message, and **starts a new foreground model turn** to integrate it. The receipt is not the final answer.
 
 `task_status` reads the journal without waking workers or changing state. With no arguments the foreground sees only the root tasks submitted by its session; a worker sees only its direct children. `{"runId":"…"}` selects one run, and `"tree":true` includes descendants of the selection (or expands the default listing). A worker cannot query its own run, ancestors, siblings, or other trees. Unknown or unauthorized `runId` values are rejected. `taskId` filters the authorized result.
 
-Each row includes task/run IDs, parent, status, `waitingFor`, `activeAttempt`, `delivery`, `terminal`, and up to ten `recentEvents` in sequence order. `createdAt` is the task's stored creation time; `updatedAt` is the timestamp of the latest event recorded for that run, not of a query or a change to another run. New events store ISO 8601 UTC timestamps in `at`. For a legacy event `at` is `null` (unknown); `updatedAt` is also `null` when the latest event has no timestamp or there are no events. Existing journals are upgraded without backfilling or rewriting those rows.
+Each row includes task/run IDs, parent, `role` (`"alfred"` or `null` for pre-role runs), status, `waitingFor`, `activeAttempt`, `delivery`, `terminal`, and up to ten `recentEvents` in sequence order. `createdAt` is the task's stored creation time; `updatedAt` is the timestamp of the latest event recorded for that run, not of a query or a change to another run. New events store ISO 8601 UTC timestamps in `at`. For a legacy event `at` is `null` (unknown); `updatedAt` is also `null` when the latest event has no timestamp or there are no events. Existing journals are upgraded without backfilling or rewriting those rows.
 
 `activeAttempt` is set only while the run is `running`. A child delivery is `pending` while its parent still waits on it and `consumed` once the journal assigns it to a resumed parent attempt. That is not proof that a model read the result, or that the foreground received it. `terminal` reflects the persisted run state, independently of delivery.
 
@@ -15,10 +17,10 @@ Use the **Node.js build of Pi 1.8.0** and Node **22.19.0 or newer**. The journal
 From this checkout, in a terminal:
 
 ```sh
-pi -e ./index.ts --model kimi-coding/k3-256k --tools delegate,task_status --name dokana-demo
+pi -e ./index.ts --model kimi-coding/k3-256k --name dokana-demo
 ```
 
-`-e` loads the extension for this invocation without installing it. The bundled Node CLI supplies the extension's SDK dependencies; `npm ci` is **not required for this use**. `--tools delegate,task_status` limits the demo's ordinary model tools; it is not a sandbox or a way to disable all separately configured MCP tools. Use a trusted working directory and Pi configuration.
+`-e` loads the extension for this invocation without installing it. The bundled Node CLI supplies the extension's SDK dependencies; `npm ci` is **not required for this use**. Jester keeps the tools already enabled in Pi. You can limit its ordinary model tools with `--tools delegate,task_status`; this does not change Alfred's allowlist, sandbox either role, or disable all separately configured MCP tools. Use a trusted working directory and Pi configuration.
 
 For a real `kimi-coding/k3-256k` request, configure Pi's `Kimi For Coding` provider with an authorized `KIMI_API_KEY` or use Pi's `/login` with an eligible Kimi Code subscription. The selected model must be available to that credential and account; a catalog entry or successful selection does not establish entitlement. Workers use the same foreground provider registry for streaming, so real requests use its configured credentials and can incur charges. The offline regression does not verify account access.
 
@@ -26,7 +28,7 @@ Try these prompts in order:
 
 1. `Answer directly without using tools: what is 7 × 8?`
 2. `Use delegate with this task: Compare two ways to organize a five-item reading list. Give one trade-off for each and recommend one. Stop after the receipt, then use the result to answer me.`
-3. Optional nested example: `Delegate a task to draft a three-line poem about rain. Tell the worker to delegate one child task to suggest a final image, then use the child's answer in the poem.`
+3. Optional nested example: `Ask Alfred to draft a three-line poem about rain. Have Alfred delegate one child task to another Alfred to suggest a final image, then use the child's answer in the poem.`
 
 These are model instructions, not slash commands. The model decides whether to call the tool. For an explicit chain (for example, research, then compare, then recommend), tell it to preserve the remaining steps and stopping condition when delegating; ordinary requests can still be answered directly. Use `task_status` to inspect progress without waking workers. For deterministic offline examples of direct answers and nested delegation, run the CLI check below.
 
@@ -36,7 +38,7 @@ These are model instructions, not slash commands. The model decides whether to c
 - Reopen **the same saved foreground session** with the extension loaded and the same state directory. For example, replace `/path/to/session.jsonl` with the path from `/session`:
 
   ```sh
-  pi -e ./index.ts --model kimi-coding/k3-256k --tools delegate,task_status --session '/path/to/session.jsonl'
+  pi -e ./index.ts --model kimi-coding/k3-256k --session '/path/to/session.jsonl'
   ```
 
 - Alternatively, pass `--resume` instead of `--session` and pick the saved session, or use `/resume` inside Pi with the extension already loaded. `--continue` selects the latest session for the current directory, so use it only if that is the session you want. If you left the submitting branch, return to it with `/tree`. Do not start a new session, fork, or use `--no-session` if you intend to recover pending work.
@@ -53,7 +55,9 @@ These are model instructions, not slash commands. The model decides whether to c
 
 The extension requests `0700` when creating state and worker directories. It does not tighten existing permissions or encrypt the journal or transcripts. Use a private, user-owned location outside shared directories and a restrictive `umask` (for example, `077`) for new files. Task text, model outputs, and errors can be stored locally and sent to the configured provider. Keep state, sessions, and credentials out of Git.
 
-Workers run in the same Node process with separate Pi sessions, a worker-specific system prompt, and only the `delegate` and `task_status` tools. They do not load foreground history, tools, extensions, skills, or project context, and do not open their own credential store. They use the host registry with the selected provider model at worker session open; an `unknown` or virtual model cannot delegate through this adapter. This is model-context and tool isolation, not an OS or network security boundary. Pass all necessary context in the task and do not put secrets in it.
+Workers run in the same Node process with separate Pi sessions. Alfred gets `delegate`, `task_status`, `read`, `bash`, `edit`, `write`, `grep`, `find`, and `ls` from the Pi role policy in `runtime/roles.mjs`, not from the foreground's tool selection. The assigned role is persisted and reused on resume. Pre-role tasks and their descendants keep only `delegate` and `task_status`; replaying an old request does not upgrade it to Alfred.
+
+Workers do not load foreground history, extensions, skills, or project context and do not open their own credential store. They use the host registry with the selected provider model at worker session open; an `unknown` or virtual model cannot delegate through this adapter. Tool and context isolation is not an OS, filesystem, or network sandbox: Alfred's built-ins (including `bash`) run with your Pi process's access. Pass necessary context in the task without putting secrets in it.
 
 ## Recovery and limits
 
@@ -78,7 +82,7 @@ PI_CLI="$(command -v pi)" npm run test:all
 | --- | --- |
 | `npm test` | `runtime/host-test.mjs` tests the real SDK foreground, worker isolation, branch delivery, restart deduplication, and the warning for an interrupted follow-up. `worker-spike/src/journal-test.mjs` checks status scope, timestamps, legacy migration, and SQLite recovery (including a killed writer and `needs_review`); `worker-spike/runtime/pool-test.mjs` checks the persistent pool. |
 | `npm run test:spikes` | `integration/check.mjs`, `worker-spike/src/verify.mjs`, and `root-spike/smoke.mjs` exercise the original in-memory delegation spike via the local npm Pi 1.7.0 SDK. The runner enters `root-spike/` for its smoke test. |
-| `npm run test:cli -- "$(command -v pi)"` | `runtime/host-cli-test.mjs` runs the external Node CLI in RPC mode with a standalone copy of the extension and a loopback `kimi-coding/k3-256k` endpoint. Its optional `--shallow` skips the recursive path; the full regression does not use it. |
-| `npm run test:sigkill` | `worker-spike/runtime/sigkill-recovery-test.mjs` uses real SDK worker sessions and scripted responses. It checks recovery when Pi is killed after the child result is durable but before the parent resumes: restart must reopen the same parent transcript and consume the result without rerunning the child. |
+| `npm run test:cli -- "$(command -v pi)"` | Runs the external Node CLI against a loopback `kimi-coding/k3-256k` endpoint. Checks Jester → Alfred → Alfred on the same selected model, an actual Alfred `read`, role rejection, and read-only subtree status. `--shallow` skips recursion in the standalone-extension check; the full regression does not use it. |
+| `npm run test:sigkill` | `worker-spike/runtime/sigkill-recovery-test.mjs` kills Pi after the child result is durable but before the parent resumes. Restart must reopen the same parent transcript with Alfred's tool policy and consume the result without rerunning the child. |
 
 Regression commands use scratch state and do not read your Pi credentials or contact a real model provider. The loopback CLI check is not a manual TUI or real-provider test. The separate `model-probe/check.mjs` inspects the user's local Pi configuration and is deliberately excluded. For the old in-memory implementation, see [worker verification](worker-spike/README.md) and [foreground smoke](root-spike/README.md).
