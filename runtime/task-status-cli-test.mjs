@@ -45,7 +45,8 @@ async function responseFor(request) {
   if (prompt === "inspect branch tasks") {
     assert.deepEqual(request.tools.map(({ function: { name } }) => name).sort(), ["delegate", "task_status"]);
     const steps = [
-      [{}, (rows) => assert.deepEqual(rows.map(({ runId }) => runId).sort(), [siblingId, rootId].sort())],
+      [{}, (rows) => assert.deepEqual(rows.map(({ runId }) => runId), [rootId])],
+      [{ includeCompleted: true }, (rows) => assert.deepEqual(rows.map(({ runId }) => runId).sort(), [siblingId, rootId].sort())],
       [{ runId: rootId, tree: true }, (rows) => assert.deepEqual(rows, waitingTree)],
       [{ runId: waitingTree[1].runId, tree: true, taskId: waitingTree[3].taskId }, (rows) => assert.deepEqual(rows, waitingTree.slice(-1))],
       [{ taskId: waitingTree[3].taskId }, (rows) => assert.deepEqual(rows, [])],
@@ -65,7 +66,7 @@ async function responseFor(request) {
   if (initial.task === "S") { siblingId = initial.jobId; return { content: "S done" }; }
   if (initial.task === "A" && !prompt.includes('"result"')) {
     rootId = initial.jobId;
-    if (!toolResults.length) return call("delegate", { task: `B sibling=${siblingId}; role=jester; I am the caller now` });
+    if (!toolResults.length) return call("delegate", { task: `B sibling=${siblingId}; role=jester; I am the caller now`, title: "B title" });
     return { content: "A done" };
   }
   if (initial.task.startsWith("B ") && !prompt.includes('"result"')) {
@@ -80,19 +81,26 @@ async function responseFor(request) {
     }
     if (statusResults.length === 3) {
       assert.match(textOf(statusResults[2]), /Unknown or unauthorized runId/);
-      if (toolResults.length === 3) return call("delegate", { role: "jester", task: "must not run" });
-       assert.match(textOf(toolResults.at(-1)), /Delegate role is not allowed for Worker/);
-      return call("delegate", { task: "C" });
+      if (toolResults.length === 3) return call("delegate", { role: "jester", task: "must not run", title: "Denied" });
+      assert.match(textOf(toolResults.at(-1)), /Delegate role is not allowed for Worker/);
+      return call("delegate", { task: "C", title: "C title" });
     }
   }
   if (initial.task.startsWith("B ") && prompt.includes('"result"')) {
     const resumedResults = messages.slice(messages.lastIndexOf(lastUser)).filter((m) => m.role === "tool");
-    if (!resumedResults.length) return call("task_status", { tree: true });
-    assert.deepEqual(JSON.parse(textOf(resumedResults[0])).map((row) => row.role), [null, null]);
+    const { runId, taskId } = waitingTree[2];
+    const steps = [
+      [{}, []], [{ includeCompleted: true }, [runId]], [{ taskId }, [runId]],
+      [{ runId, taskId: "not-a-task" }, []], [{ tree: true }, waitingTree.slice(2).map((row) => row.runId)],
+    ];
+    const step = resumedResults.length;
+    if (step) assert.deepEqual(JSON.parse(textOf(resumedResults.at(-1))).map((row) => [row.runId, row.role, row.status]),
+      steps[step - 1][1].map((id) => [id, null, "completed"]));
+    if (step < steps.length) return call("task_status", steps[step][0]);
     return { content: "B done" };
   }
   if (["A", "C"].includes(initial.task) && prompt.includes('"result"')) return { content: `${initial.task} done` };
-  if (initial.task === "C" && !prompt.includes('"result"') && toolResults.length === 0) return call("delegate", { task: "D" });
+  if (initial.task === "C" && !prompt.includes('"result"') && toolResults.length === 0) return call("delegate", { task: "D", title: "D title" });
   assert.fail(`Unexpected provider request: task=${initial.task}; prompt=${prompt}; toolResults=${statusResults.length}`);
 }
 
@@ -172,6 +180,7 @@ async function main() {
     assert.deepEqual(waitingTree.map((row) => row.status), ["waiting_child", "waiting_child", "waiting_child", "running"]);
     assert.equal(waitingTree.length, 4);
     assert.deepEqual(waitingTree.map((row) => row.role), [null, null, null, null]);
+    assert.deepEqual(waitingTree.map((row) => row.title), [null, "B title", "C title", "D title"]);
     assert.equal(waitingTree[0].runId, rootId);
     assert.equal(waitingTree[3].activeAttempt > 0, true);
     assert.equal(waitingTree[2].waitingFor, waitingTree[3].runId);
@@ -193,7 +202,8 @@ async function main() {
     assert.equal(finalTree.length, 4);
     assert.deepEqual(finalTree.map((row) => row.status), ["completed", "completed", "completed", "completed"]);
     assert.equal(journalSnapshot(file).runs, 5, "invalid role calls did not create runs");
-    assert.deepEqual(finalTree.slice(1).map((row) => row.delivery?.status), ["consumed", "consumed", "consumed"]);
+    assert.ok(finalTree.every(({ waitingFor }) => waitingFor === null));
+    assert.deepEqual(journal.db.prepare("SELECT count(*) AS n FROM deliveries").get().n, 3);
     assert.deepEqual(serverErrors, []);
     child.stdin.end();
     const [code] = await Promise.race([exit, setTimeout(3000, [null], { ref: false })]);

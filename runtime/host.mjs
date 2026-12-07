@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import { Check } from "typebox/value";
 import { createPool } from "../worker-spike/runtime/pool.mjs";
 import { delegateKey, hasModelStream, openHostNode } from "./host-node.mjs";
-import { jester, parseDelegation, taskStatusTool } from "./roles.mjs";
+import { jester, parseDelegation, resolveDelegationRole, taskStatusTool } from "./roles.mjs";
 
 const REQUEST = "pi-dokana:request";
 const ANCHOR = "pi-dokana:anchor";
@@ -143,14 +143,14 @@ export function createHost(pi) {
         for (const entry of ctx.sessionManager.getEntries()) {
           if (entry.type !== "custom" || entry.data?.owner !== scope) continue;
           if (entry.customType === REQUEST) {
-            const { key, task, role: savedRole } = entry.data;
+            const { key, task, title = null, role: savedRole } = entry.data;
             // A pre-role intent may be replayed, but never with the new role's tools.
-            const role = savedRole == null ? null : parseDelegation(jester, { task, role: savedRole }).role;
+            const role = savedRole == null ? null : resolveDelegationRole(jester, savedRole);
             if (seen.has(key)) {
               const row = host.pool.byKey(key);
               if (row?.task === task && row.role === role) host.requests.set(key, { id: row.id, anchor: entry.id });
             } else {
-              const { id } = host.pool.submit({ key, task, role });
+              const { id } = host.pool.submit({ key, task, title, role });
               host.requests.set(key, { id, anchor: entry.id });
             }
           } else if (entry.customType === ANCHOR) {
@@ -206,18 +206,18 @@ export function createHost(pi) {
       wake(ctx);
     },
     submit(ctx, callId, input) {
-      const { task, role } = parseDelegation(jester, input);
+      const assignment = parseDelegation(jester, input);
       const host = active;
       if (!host || host.owner !== owner(ctx)) throw new Error("No pool for this foreground session");
       if (!hasModelStream(ctx)) throw new Error("Delegation requires a selected provider model with a model registry stream");
       const manager = ctx.sessionManager;
       if (!manager.getSessionFile()) throw new Error("Delegation requires a saved session (omit --no-session)");
       const key = delegateKey(manager, callId);
-      if (host.requests.has(key)) return host.pool.submit({ key, task, role }).id;
+      if (host.requests.has(key)) return host.pool.submit({ key, ...assignment }).id;
       // Write intent before enqueueing. Startup replays with the same pool key if interrupted.
-      pi.appendEntry(REQUEST, { owner: host.owner, key, task, role });
+      pi.appendEntry(REQUEST, { owner: host.owner, key, ...assignment });
       const anchor = manager.getLeafId();
-      const { id } = host.pool.submit({ key, task, role });
+      const { id } = host.pool.submit({ key, ...assignment });
       host.requests.set(key, { id, anchor });
       wake(ctx);
       return id;
@@ -226,11 +226,13 @@ export function createHost(pi) {
       const host = active;
       if (!host || host.owner !== owner(ctx)) throw new Error("No status access for this foreground session");
       if (!Check(taskStatusTool.parameters, input)) throw new TypeError("Invalid task_status input");
-      const { runId, taskId, tree } = input;
+      const { runId, taskId, tree, includeCompleted } = input;
       const branch = host.ctx.sessionManager.getBranch();
       const rootIds = branchRequests(host, branch).map(([, { id }]) => id);
-      const rows = host.pool.status({ rootIds, runId, tree });
-      if (runId !== undefined && !rows.length) throw new Error("Unknown or unauthorized runId");
+      if (runId === undefined) return host.pool.status({ rootIds, taskId, tree, includeCompleted });
+      // Check run authorization before the taskId filter, which may match nothing.
+      const rows = host.pool.status({ rootIds, runId, tree, includeCompleted });
+      if (!rows.length) throw new Error("Unknown or unauthorized runId");
       return taskId === undefined ? rows : rows.filter((row) => row.taskId === taskId);
     },
   };

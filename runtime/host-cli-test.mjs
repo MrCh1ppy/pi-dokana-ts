@@ -19,6 +19,7 @@ const entry = join(extension, "index.ts");
 const probe = join(scratch, "probe.ts");
 const provider = "kimi-coding", model = "k3-256k-dokana-test";
 const childRoles = ["oracle", "explorer", "low-worker"];
+const titleFor = (role) => role === "alfred" ? "Root title" : `${role} title`;
 const childResults = ["oracle evidence", "explorer evidence", "low worker implemented"];
 const rootResult = `Alfred loopback result: ${childResults.join("; ")}`;
 const runIds = {};
@@ -41,7 +42,7 @@ const written = join(loopbackCwd, "fixtures", "written.txt");
 const read = ["read", { path: "fixtures/fixture.txt" }, (text) => assert.match(text, /dokana scratch fixture/)];
 const statusEmpty = ["task_status", { tree: true }, (text) => assert.deepEqual(JSON.parse(text), [])];
 const deny = (name, args, pattern = /not found|unknown tool/i) => [name, args, (text) => assert.match(text, pattern), true];
-const forbiddenDelegate = deny("delegate", { task: "must not run", role: "oracle" });
+const forbiddenDelegate = deny("delegate", { task: "must not run", title: "Denied", role: "oracle" });
 const forbiddenEdit = deny("edit", { path: written, edits: [{ oldText: "after edit", newText: "forbidden edit" }] });
 const forbiddenWrite = deny("write", { path: written, content: "forbidden write\n" });
 const calls = { alfred: [
@@ -66,8 +67,8 @@ const calls = { alfred: [
   ["ls", { path: "fixtures" }, (text) => assert.deepEqual(text.trim().split("\n").sort(), ["fixture.txt", "written.txt"])],
   statusEmpty,
   ...["deep-worker", "jester", "alfred"].map((role) =>
-    deny("delegate", { task: "must not run", role }, /Delegate role is not allowed for Alfred/)),
-  deny("delegate", { task: "must not run" }, /delegate requires an explicit role/),
+    deny("delegate", { task: "must not run", title: "Denied", role }, /Delegate role is not allowed for Alfred/)),
+  deny("delegate", { task: "must not run", title: "Denied" }, /delegate requires an explicit role/),
 ], oracle: [read, statusEmpty, deny("bash", { command: "printf 'must not run'" }), forbiddenEdit, forbiddenWrite, forbiddenDelegate],
 explorer: [read, ["bash", { command: "pwd -P", timeout: 2 }, (text) => assert.equal(text.trim(), realpathSync(loopbackCwd))],
   statusEmpty, forbiddenEdit, forbiddenWrite, forbiddenDelegate],
@@ -80,9 +81,12 @@ const toolStage = (role, [name, args, , denied]) => `${role} ${denied ? "denied 
 
 function checkTree(text, roles) {
   const rows = JSON.parse(text);
-  assert.deepEqual(rows.map(({ role, runId, parentId, status, delivery }) => [role, runId, parentId, status, delivery?.status]),
-    roles.map((role) => role === "alfred" ? [role, runIds.alfred, null, "completed", undefined] :
-      [role, runIds[role], runIds.alfred, "completed", "consumed"]));
+  assert.deepEqual(rows.map(({ role, runId, parentId, title, status }) => [role, runId, parentId, title, status]),
+    roles.map((role) => [role, runIds[role], role === "alfred" ? null : runIds.alfred, titleFor(role), "completed"]));
+  for (const row of rows) {
+    assert.deepEqual(Object.keys(row).sort(), ["taskId", "runId", "parentId", "role", "title", "status", "activeAttempt", "createdAt", "waitingFor", "recentEvents"].sort());
+    for (const event of row.recentEvents) assert.deepEqual(Object.keys(event).sort(), ["at", "kind"]);
+  }
 }
 
 function tryCalls(role, results) {
@@ -100,7 +104,7 @@ function assignChild(index) {
   const role = childRoles[index];
   stages.push(`alfred assigns ${role}`);
   // Some providers reuse call IDs across turns. These must still create distinct children.
-  return call("reused_child_call", "delegate", { task: `child ${role}`, role });
+  return call("reused_child_call", "delegate", { task: `child ${role}`, title: ` ${titleFor(role)} `, role });
 }
 
 function responseFor({ messages, tools, model: modelId }) {
@@ -116,15 +120,22 @@ function responseFor({ messages, tools, model: modelId }) {
   const results = messages.slice(messages.lastIndexOf(user)).filter(({ role }) => role === "tool");
   if (text === "answer directly") { stages.push("direct"); return { content: "loopback direct answer" }; }
   if (text === "please delegate this to Alfred") {
+    const schema = tools.find(({ function: { name } }) => name === "delegate").function.parameters;
+    assert.ok(schema.required.includes("title"));
+    const { minLength, maxLength, type, description } = schema.properties.title;
+    assert.deepEqual([minLength, maxLength, type], [1, 60, "string"]);
+    assert.match(description, /title for task status/);
     stages.push("Jester delegates");
-    return call("root_call", "delegate", { task: "  root input  ", role: "alfred" });
+    return call("root_call", "delegate", { task: "  root input  ", title: ` ${titleFor("alfred")} `, role: "alfred" });
   }
   if (text.startsWith("check session status")) {
-    const [result] = results;
-    if (!result) return call("session_status", "task_status", {});
-    const rows = JSON.parse(textOf(result));
-    const expected = text.endsWith("empty") ? [] : [[text.split(" ").at(-1), "completed"]];
-    assert.deepEqual(rows.map(({ runId, status }) => [runId, status]), expected);
+    const runId = text.split(" ").at(-1);
+    const completed = runId === "empty" ? [] : [[runId, "completed"]];
+    const steps = [[{}, []], [{ includeCompleted: true }, completed]];
+    if (completed.length) steps.push([{ runId }, completed], [{ runId, taskId: "not-a-task" }, []]);
+    const step = results.length;
+    if (step) assert.deepEqual(JSON.parse(textOf(results.at(-1))).map(({ runId, status }) => [runId, status]), steps[step - 1][1]);
+    if (step < steps.length) return call(`session_status_${step}`, "task_status", steps[step][0]);
     return { content: `verified: ${text}` };
   }
   if (text.startsWith("Task ")) {
@@ -164,9 +175,9 @@ function checkJournal() {
   const scope = readdirSync(state).find((dir) => readdirSync(join(state, dir)).includes("nodes"));
   const db = new DatabaseSync(join(state, scope, "journal.sqlite"), { readOnly: true });
   try {
-    const runs = db.prepare("SELECT id, role, parent_id, session_file, state FROM runs ORDER BY rowid").all();
-    assert.deepEqual(runs.map(({ id, role, parent_id, state }) => [id, role, parent_id, state]),
-      ["alfred", ...childRoles].map((role) => [runIds[role], role, role === "alfred" ? null : runIds.alfred, "completed"]));
+    const runs = db.prepare("SELECT runs.*, tasks.title FROM runs JOIN tasks ON tasks.id=runs.task_id ORDER BY runs.rowid").all();
+    assert.deepEqual(runs.map(({ id, role, parent_id, state, title }) => [id, role, parent_id, state, title]),
+      ["alfred", ...childRoles].map((role) => [runIds[role], role, role === "alfred" ? null : runIds.alfred, "completed", titleFor(role)]));
     const delivered = db.prepare("SELECT event FROM deliveries ORDER BY rowid").all().map(({ event }) => JSON.parse(event));
     assert.deepEqual(delivered.map(({ jobId, result }) => [jobId, result]), childRoles.map((role, i) => [runIds[role], childResults[i]]));
     const attempts = db.prepare("SELECT run_id, payload FROM events WHERE kind='attempt_started' ORDER BY seq").all();
@@ -292,6 +303,7 @@ try {
     await rpc.response("delegate", "prompt", { message: "please delegate this to Alfred" });
     const intent = await rpc.wait((event) => event.entry?.customType === "pi-dokana:request", "persisted request");
     assert.equal(intent.entry.data.task, "root input");
+    assert.equal(intent.entry.data.title, titleFor("alfred"));
     assert.equal(intent.entry.data.role, "alfred");
     const receipt = await rpc.wait((event) => event.type === "tool_execution_end" && event.toolName === "delegate", "delegate receipt");
     assert.equal(receipt.isError, false);

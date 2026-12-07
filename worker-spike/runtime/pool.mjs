@@ -26,16 +26,20 @@ export function createPool({ stateDir, cwd, openNode, onChange = () => {}, ...wo
         node=await openNode({ ...workerOptions, cwd, id:row.id, task:row.task, role:row.role,
           sessionFile:row.session_file, onEvent:(kind,data)=>{
             if(kind==="task_status") {
-              if(!data || typeof data!=="object" || Array.isArray(data) || Object.keys(data).some(k=>!["taskId","runId","tree"].includes(k)) ||
-                (data.taskId!==undefined&&typeof data.taskId!=="string") || (data.runId!==undefined&&typeof data.runId!=="string") || (data.tree!==undefined&&typeof data.tree!=="boolean")) throw new TypeError("Invalid task_status input");
-              const rows=journal.status({scopeRunId:row.id,runId:data.runId,tree:data.tree===true});
-              if(data.runId!==undefined&&!rows.length) throw new Error("Unknown or unauthorized runId");
-              return data.taskId===undefined?rows:rows.filter(r=>r.taskId===data.taskId);
+              if(!data || typeof data!=="object" || Array.isArray(data) || Object.keys(data).some(k=>!["taskId","runId","tree","includeCompleted"].includes(k)) ||
+                (data.taskId!==undefined&&typeof data.taskId!=="string") || (data.runId!==undefined&&typeof data.runId!=="string") ||
+                (data.tree!==undefined&&typeof data.tree!=="boolean") || (data.includeCompleted!==undefined&&typeof data.includeCompleted!=="boolean")) throw new TypeError("Invalid task_status input");
+              const {runId,taskId,tree,includeCompleted}=data;
+              if(runId===undefined) return journal.status({scopeRunId:row.id,taskId,tree,includeCompleted});
+              // Check run authorization before the taskId filter, which may match nothing.
+              const rows=journal.status({scopeRunId:row.id,runId,tree,includeCompleted});
+              if(!rows.length) throw new Error("Unknown or unauthorized runId");
+              return taskId===undefined?rows:rows.filter(r=>r.taskId===taskId);
             }
             if(kind!=="delegate") return;
-              const {id,created}=journal.delegate(row.id,data?.key,data?.task,attempt.attemptId,data?.role);
-             if(created) notify(id);
-             return {accepted:true,jobId:id,state:"queued"};
+            const {id,created}=journal.delegate(row.id,data?.key,data?.task,attempt.attemptId,data?.role,data?.title);
+            if(created) notify(id);
+            return {accepted:true,jobId:id,state:"queued"};
           }});
         const session=node.session ?? node;
         const sf=node.sessionFile ?? session.sessionFile;
@@ -53,8 +57,8 @@ export function createPool({ stateDir, cwd, openNode, onChange = () => {}, ...wo
     }
   }
   return {
-    submit({key,task,role}) { if(closed) throw new Error("Pool is closed");
-       const {id,state,created}=journal.dispatch(task,{key,role});
+    submit({key,task,title,role}) { if(closed) throw new Error("Pool is closed");
+       const {id,state,created}=journal.dispatch(task,{key,title,role});
        if(created) { notify(id); enqueue(); }
        return {id,state}; },
     start() { if(closed)throw new Error("Pool is closed"); if(!started){started=true; enqueue();} return pumping ?? Promise.resolve(); },

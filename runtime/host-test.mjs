@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { setImmediate, setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { Journal } from "../worker-spike/src/journal.mjs";
 import { alfred, jester, parseDelegation, workerPolicy } from "./roles.mjs";
 
 test("exact role tool and delegation matrix, including closed deep-worker and legacy", () => {
@@ -24,20 +25,28 @@ test("exact role tool and delegation matrix, including closed deep-worker and le
     assert.deepEqual([...policy.tools].sort(), [...tools, "task_status"].sort(), policy.display);
     assert.deepEqual(policy.allowedTargets, allowedTargets);
     for (const role of targets) {
-      const assign = () => parseDelegation(policy, { task: "  work  ", role });
-      if (allowedTargets.includes(role)) assert.deepEqual(assign(), { task: "work", role });
+      const assign = () => parseDelegation(policy, { task: "  work  ", title: " Work ", role });
+      if (allowedTargets.includes(role)) assert.deepEqual(assign(), { task: "work", title: "Work", role });
       else assert.throws(assign, new RegExp(`Delegate role is not allowed for ${policy.display}`));
     }
-    const implicit = () => parseDelegation(policy, { task: "  work  " });
+    const implicit = () => parseDelegation(policy, { task: "  work  ", title: " Work " });
     if (policy === jester || policy.id === null) {
-      assert.deepEqual(implicit(), { task: "work", role: policy === jester ? "alfred" : null });
+      assert.deepEqual(implicit(), { task: "work", title: "Work", role: policy === jester ? "alfred" : null });
     } else assert.throws(implicit, /explicit role|role is not allowed/);
   }
   for (const role of ["jester", "constructor", "__proto__", ["oracle"]]) {
     assert.throws(() => workerPolicy(role), /Unsupported worker role/);
   }
-  assert.throws(() => parseDelegation(alfred, { task: " ", role: "oracle" }), /non-empty task/);
-  assert.throws(() => parseDelegation(alfred, { task: "work", role: "oracle", caller: "jester" }), /Invalid delegate input/);
+  assert.throws(() => parseDelegation(alfred, { task: " ", title: "Work", role: "oracle" }), /non-empty task/);
+  assert.throws(() => parseDelegation(alfred, { task: "work", title: "Work", role: "oracle", caller: "jester" }), /Invalid delegate input/);
+  for (const fields of [{}, { title: null }, { title: "" }, { title: " \t " }, { title: "x".repeat(61) }]) {
+    assert.throws(() => parseDelegation(jester, { task: "work", ...fields }), /requires a title/);
+  }
+  const maxTitle = "x".repeat(60);
+  assert.equal(parseDelegation(jester, { task: "work", title: ` ${maxTitle} ` }).title, maxTitle);
+  const maxEmojiTitle = "😀".repeat(30); // 60 UTF-16 code units.
+  assert.equal(parseDelegation(jester, { task: "work", title: ` ${maxEmojiTitle} ` }).title, maxEmojiTitle);
+  assert.throws(() => parseDelegation(jester, { task: "work", title: "😀".repeat(31) }), /requires a title/);
 });
 
 test("real SDK foreground, branch-local delivery, restart dedup and interrupted follow-up", { timeout: 15000 }, async (t) => {
@@ -97,7 +106,7 @@ test("real SDK foreground, branch-local delivery, restart dedup and interrupted 
   const toolNames = (request) => request.messages.flatMap((message) => message.toolsAdded ?? []).map(({ name }) => name).sort();
   const toolResults = (session) => session.messages.filter(({ role }) => role === "toolResult");
   const statusCalls = (...inputs) => reply(inputs.map((input) => fauxToolCall("task_status", input)));
-  const delegate = (task) => reply(fauxToolCall("delegate", { task }, { id: "reused-call-id" }), { stopReason: "toolUse" });
+  const delegate = (task) => reply(fauxToolCall("delegate", { task, title: task }, { id: "reused-call-id" }), { stopReason: "toolUse" });
   function receiptId(session) {
     const receipt = toolResults(session).at(-1);
     assert.equal(receipt.toolName, "delegate");
@@ -124,7 +133,7 @@ test("real SDK foreground, branch-local delivery, restart dedup and interrupted 
       return reply([
         fauxToolCall("read", { path: "package.json" }),
         fauxToolCall("bash", { command: "printf 'must not run'" }),
-        fauxToolCall("delegate", { task: "must not run", role: "jester" }),
+        fauxToolCall("delegate", { task: "must not run", title: "Denied", role: "jester" }),
       ]);
     },
     reply("direct answer"),
@@ -156,6 +165,7 @@ test("real SDK foreground, branch-local delivery, restart dedup and interrupted 
   const [intent] = requests(manager.getEntries());
   assert.equal(intent.data.key, `${intent.parentId}:reused-call-id`);
   assert.equal(intent.data.task, "work in background");
+  assert.equal(intent.data.title, "work in background");
   assert.equal(intent.data.role, "alfred");
   await started.promise;
   assert.equal(results(manager.getEntries()).length, 0);
@@ -168,6 +178,7 @@ test("real SDK foreground, branch-local delivery, restart dedup and interrupted 
   await session.prompt("stay in origin");
   const rows = JSON.parse(toolResults(session).at(-1).content[0].text);
   assert.deepEqual(rows.map(({ runId, status, role }) => [runId, status, role]), [[runId, "running", "alfred"]]);
+  assert.equal(rows[0].title, "work in background");
   taskId = rows[0].taskId;
   const origin = manager.getBranch().findLast((entry) => entry.type === "message" && entry.message.role === "assistant").id;
   assert.ok(manager.getEntries().some((entry) => entry.customType === "pi-dokana:anchor" && entry.data.anchor === origin));
@@ -284,7 +295,7 @@ test("real SDK foreground, branch-local delivery, restart dedup and interrupted 
       assert.doesNotMatch(JSON.stringify(request.messages.find((message) => message.role === "system")), /You are Alfred/);
     };
     faux.setResponses([
-      (request) => { legacyOnly(request); return reply(fauxToolCall("delegate", { role: "alfred", task: "privileged child" })); },
+      (request) => { legacyOnly(request); return reply(fauxToolCall("delegate", { role: "alfred", task: "privileged child", title: "Denied" })); },
       (request) => {
         assert.match(JSON.stringify(request.messages.at(-1)), /Delegate role is not allowed for Worker/);
         return delegate("legacy child");
@@ -300,15 +311,15 @@ test("real SDK foreground, branch-local delivery, restart dedup and interrupted 
     await finish(session);
   });
 
-  await t.test("durable delegate intent replays if interrupted before pool submission", async () => {
+  for (const title of [undefined, "Replay title"]) await t.test(`durable delegate intent replays before pool submission (${title ?? "historical"})`, async () => {
     const faux = fauxProvider({ provider: "dokana-replay-delegate" });
     const manager = SessionManager.create(cwd, sessionDir);
     const owner = createHash("sha256").update(JSON.stringify([cwd, manager.getSessionId()])).digest("hex");
     const task = "finish the interrupted task";
     manager.appendMessage({ role: "user", content: [{ type: "text", text: "Delegate the task" }], timestamp: Date.now() });
-    const call = manager.appendMessage(delegate(task));
+    const call = manager.appendMessage(reply(fauxToolCall("delegate", { task, title }, { id: "reused-call-id" }), { stopReason: "toolUse" }));
     const key = `${call}:reused-call-id`;
-    manager.appendCustomEntry("pi-dokana:request", { owner, key, task, role: "alfred" });
+    manager.appendCustomEntry("pi-dokana:request", { owner, key, task, ...(title === undefined ? {} : { title }), role: "alfred" });
     faux.setResponses([
       (request) => { assert.match(JSON.stringify(request.messages), /You are Alfred/); return reply("recovered worker intent"); },
       reply("recovered result integrated"),
@@ -319,6 +330,9 @@ test("real SDK foreground, branch-local delivery, restart dedup and interrupted 
     assert.equal(result.details.key, key);
     assert.equal(faux.state.callCount, 2);
     await finish(session);
+    const journal = new Journal(join(cwd, ".pi-dokana", owner, "journal.sqlite"));
+    try { assert.equal(journal.get(result.details.id).title, title ?? null); }
+    finally { journal.close(); }
   });
 
   await t.test("a registered specialist is not a valid foreground replay target", async () => {

@@ -6,7 +6,11 @@ import { parseDelegation, taskStatusTool, workerPolicy } from "./roles.mjs";
 
 export const delegateTool = {
   name: "delegate", label: "Delegate",
-  parameters: Type.Object({ task: Type.String({ minLength: 1 }), role: Type.Optional(Type.String({ description: "Target role ID; omit if only one is allowed" })) }, { additionalProperties: false }),
+  parameters: Type.Object({
+    task: Type.String({ minLength: 1 }),
+    title: Type.String({ minLength: 1, maxLength: 60, description: "Short, human-readable title for task status (1–60 characters; omit surrounding whitespace)." }),
+    role: Type.Optional(Type.String({ description: "Target role ID; omit if only one is allowed" })),
+  }, { additionalProperties: false }),
 };
 
 export function delegateKey(manager, callId) {

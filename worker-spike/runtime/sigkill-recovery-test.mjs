@@ -33,7 +33,7 @@ if(process.argv[2]==="worker") {
       ["find","grep","ls","read","task_status"] : ["bash","delegate","edit","find","grep","ls","read","task_status","write"]);
     if(encoded.includes("RESULT_C_SENTINEL")){if(!existsSync(join(stateDir,"consumed"))){writeFileSync(join(stateDir,"consumed"),"yes");count("parentConsumesC");}return reply("B_USED_C_RESULT");}
     if(oracle){assert.match(encoded,/TASK_C_SENTINEL/);return reply("RESULT_C_SENTINEL");}
-    return reply(fauxToolCall("delegate",{task:"TASK_C_SENTINEL",role:"oracle"}));
+    return reply(fauxToolCall("delegate",{task:"TASK_C_SENTINEL",title:"Oracle evidence",role:"oracle"}));
   };
   faux.setResponses(Array.from({length:32},()=>controlled));
   const checkpoint=(name,id)=>{

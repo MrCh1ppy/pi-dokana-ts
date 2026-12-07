@@ -11,7 +11,7 @@ export class Journal {
     this.db = new DatabaseSync(this.file, { timeout: 5000 });
     try {
       this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
-      CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY, task TEXT NOT NULL, created_at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY, task TEXT NOT NULL, created_at TEXT NOT NULL, title TEXT);
       CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id), parent_id TEXT REFERENCES runs(id), delegate_key TEXT, session_file TEXT, state TEXT NOT NULL, result TEXT, error TEXT, role TEXT, UNIQUE(parent_id, delegate_key));
       CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL REFERENCES runs(id), kind TEXT NOT NULL, payload TEXT NOT NULL, at TEXT);
       CREATE TABLE IF NOT EXISTS waits(parent_id TEXT PRIMARY KEY REFERENCES runs(id), child_id TEXT NOT NULL UNIQUE REFERENCES runs(id));
@@ -19,20 +19,21 @@ export class Journal {
       CREATE TABLE IF NOT EXISTS owner(id INTEGER PRIMARY KEY CHECK(id=1), token TEXT NOT NULL, pid INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS root_keys(key TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id));`);
       const hasColumn=(table,name)=>this.db.prepare(`PRAGMA table_info(${table})`).all().some(col=>col.name===name);
-      if(!hasColumn("runs","error") || !hasColumn("events","at") || !hasColumn("runs","role")) this.transaction(() => {
+      if(!hasColumn("runs","error") || !hasColumn("events","at") || !hasColumn("runs","role") || !hasColumn("tasks","title")) this.transaction(() => {
         // Recheck under the writer lock. Leave historical rows (and their unknown times) intact.
         if(!hasColumn("runs","error")) this.db.exec("ALTER TABLE runs ADD COLUMN error TEXT");
         if(!hasColumn("events","at")) this.db.exec("ALTER TABLE events ADD COLUMN at TEXT");
         if(!hasColumn("runs","role")) this.db.exec("ALTER TABLE runs ADD COLUMN role TEXT");
+        if(!hasColumn("tasks","title")) this.db.exec("ALTER TABLE tasks ADD COLUMN title TEXT");
       });
     } catch(error) { this.db.close(); throw error; }
   }
   transaction(fn) { this.db.exec("BEGIN IMMEDIATE"); try { const v=fn(); this.db.exec("COMMIT"); return v; } catch(e) { this.db.exec("ROLLBACK"); throw e; } }
   acquire(token) { return this.transaction(() => { const old=this.db.prepare("SELECT pid FROM owner WHERE id=1").get(); if(old){ let alive=true; try{process.kill(old.pid,0);}catch(e){if(e.code==="ESRCH")alive=false;else throw e;} if(alive)throw new Error("Pool already owned"); this.db.prepare("DELETE FROM owner WHERE id=1").run(); } this.db.prepare("INSERT INTO owner VALUES(1,?,?)").run(token,process.pid); }); }
   release(token) { this.db.prepare("DELETE FROM owner WHERE id=1 AND token=?").run(token); }
-  createTask(task,id=randomUUID()) { this.db.prepare("INSERT INTO tasks VALUES(?,?,?)").run(id,task,new Date().toISOString()); return id; }
+  createTask(task,id=randomUUID(),title=null) { this.db.prepare("INSERT INTO tasks(id,task,created_at,title) VALUES(?,?,?,?)").run(id,task,new Date().toISOString(),title); return id; }
   createRun(taskId,{id=randomUUID(),parentId=null,delegateKey=null,role=null}={}) { this.db.prepare("INSERT INTO runs(id,task_id,parent_id,delegate_key,role,state) VALUES(?,?,?,?,?,'queued')").run(id,taskId,parentId,delegateKey,role); return id; }
-  dispatch(task, { key, id=randomUUID(), taskId=randomUUID(), role=null }={}) {
+  dispatch(task, { key, id=randomUUID(), taskId=randomUUID(), role=null, title=null }={}) {
     if(typeof key!=="string" || !key.trim()) throw new TypeError("stable key is required");
     if(typeof task!=="string" || !task.trim()) throw new TypeError("task is required");
     return this.transaction(() => {
@@ -41,29 +42,32 @@ export class Journal {
         const prior=this.get(priorId);
         if(prior.task!==task) throw new Error("Root key already used with a different task");
         if(prior.role!==role) throw new Error("Root key already used with a different role");
+        // A missing title on either side is compatible with old intents and callers.
+        if(prior.title!==null && title!==null && prior.title!==title) throw new Error("Root key already used with a different title");
         return {id:prior.id,state:prior.state,created:false};
       }
-      this.createTask(task,taskId);
+      this.createTask(task,taskId,title);
       this.createRun(taskId,{id,role});
       this.db.prepare("INSERT INTO root_keys VALUES(?,?)").run(key,id);
       this.event(id,"queued");
       return {id,state:"queued",created:true};
     });
   }
-  delegate(parent,key,task,attemptId,role=null) {
+  delegate(parent,key,task,attemptId,role=null,title=null) {
     if(typeof key!=="string" || !key.trim()) throw new Error("A stable delegate key is required");
     if(typeof task!=="string" || !task.trim()) throw new Error("A non-empty task is required");
     return this.transaction(() => {
-      const prior=this.db.prepare("SELECT runs.id,runs.role,tasks.task FROM runs JOIN tasks ON tasks.id=runs.task_id WHERE parent_id=? AND delegate_key=?").get(parent,key);
+      const prior=this.db.prepare("SELECT runs.id,runs.role,tasks.task,tasks.title FROM runs JOIN tasks ON tasks.id=runs.task_id WHERE parent_id=? AND delegate_key=?").get(parent,key);
       if(prior) {
         if(prior.task!==task) throw new Error("Delegate key already used with a different task");
         if(prior.role!==role) throw new Error("Delegate key already used with a different role");
+        if(prior.title!==null && title!==null && prior.title!==title) throw new Error("Delegate key already used with a different title");
         return {id:prior.id,created:false};
       }
       if(this.child(parent)) throw new Error("Parent already has an outstanding child");
       const active=this.db.prepare("SELECT seq FROM events WHERE run_id=? AND kind='attempt_started' ORDER BY seq DESC LIMIT 1").get(parent);
       if(this.get(parent)?.state!=="running" || !active || active.seq!==attemptId) throw new Error("Delegate requires the active parent turn");
-      const id=this.createRun(this.createTask(task),{parentId:parent,delegateKey:key,role});
+      const id=this.createRun(this.createTask(task,undefined,title),{parentId:parent,delegateKey:key,role});
       this.db.prepare("INSERT INTO waits VALUES(?,?)").run(parent,id);
       this.db.prepare("UPDATE runs SET state='waiting_child' WHERE id=?").run(parent);
       this.event(parent,"waiting_child",{childId:id,attemptId});
@@ -91,8 +95,8 @@ export class Journal {
   complete(id,result) { return this.transaction(() => { const r=this.db.prepare("UPDATE runs SET state='completed',result=?,error=NULL WHERE id=? AND state='running'").run(result,id); if(!r.changes)return false; this.event(id,'completed',{result}); return true; }); }
   fail(id,error) { return this.transaction(() => { const message=String(error); const r=this.db.prepare("UPDATE runs SET state='failed',error=? WHERE id=? AND state='running'").run(message,id); if(!r.changes)return false; this.event(id,'failed',{error:message}); return true; }); }
   deliver(child) { return this.transaction(() => { const old=this.db.prepare("SELECT event FROM deliveries WHERE child_id=?").get(child); if(old)return JSON.parse(old.event); const c=this.get(child); if(!["completed","failed","needs_review"].includes(c.state))throw new Error('Child is not terminal'); const w=this.db.prepare("SELECT parent_id FROM waits WHERE child_id=?").get(child); if(!w)return null; const event={type:c.state,jobId:child,parentId:w.parent_id,result:c.result,error:c.error}; this.db.prepare("INSERT INTO deliveries VALUES(?,?,?)").run(child,w.parent_id,JSON.stringify(event)); this.db.prepare("UPDATE runs SET state='resuming' WHERE id=? AND state='waiting_child'").run(w.parent_id); this.event(w.parent_id,'result_delivered',event); return event; }); }
-  get(id) { const r=this.db.prepare("SELECT runs.*,tasks.task FROM runs JOIN tasks ON tasks.id=runs.task_id WHERE runs.id=?").get(id); return r&&{...r}; }
-  status({rootIds=[],runId=null,tree=false,scopeRunId=null}={}) {
+  get(id) { const r=this.db.prepare("SELECT runs.*,tasks.task,tasks.title FROM runs JOIN tasks ON tasks.id=runs.task_id WHERE runs.id=?").get(id); return r&&{...r}; }
+  status({rootIds=[],runId=null,taskId=null,tree=false,includeCompleted=false,scopeRunId=null}={}) {
     // Read all related rows from one WAL snapshot; this path never calls the write transaction helper.
     this.db.exec("BEGIN");
     try {
@@ -113,23 +117,20 @@ export class Journal {
           UNION SELECT r.id FROM runs r JOIN selected s ON r.parent_id=s.id
             WHERE :tree AND r.id IS NOT :scope
         )
-        SELECT r.id,r.task_id,r.parent_id,r.role,r.state,t.created_at FROM selected s
-        JOIN runs r ON r.id=s.id JOIN tasks t ON t.id=r.task_id ORDER BY t.created_at,r.rowid`)
-        .all({rootIds:JSON.stringify(rootIds),runId,scope:scopeRunId,tree:Number(tree)});
-      const recentEvents=this.db.prepare("SELECT seq,kind,payload,at FROM events WHERE run_id=? ORDER BY seq DESC LIMIT 10");
+        SELECT r.id,r.task_id,r.parent_id,r.role,r.state,t.title,t.created_at FROM selected s
+        JOIN runs r ON r.id=s.id JOIN tasks t ON t.id=r.task_id
+        WHERE (:taskId IS NULL OR r.task_id=:taskId) AND (:showHistory OR r.state NOT IN ('completed','failed','cancelled'))
+        ORDER BY t.created_at,r.rowid`)
+        .all({rootIds:JSON.stringify(rootIds),runId,taskId,scope:scopeRunId,tree:Number(tree===true),
+          showHistory:Number(runId!==null || taskId!==null || tree===true || includeCompleted===true)});
+      const recentEvents=this.db.prepare("SELECT kind,at FROM events WHERE run_id=? ORDER BY seq DESC LIMIT 10");
       const lastAttempt=this.db.prepare("SELECT seq FROM events WHERE run_id=? AND kind='attempt_started' ORDER BY seq DESC LIMIT 1");
       const wait=this.db.prepare("SELECT child_id FROM waits WHERE parent_id=?");
-      // Only a successful resumed claim removes a delivered child's wait.
-      const deliveryState=this.db.prepare(`SELECT d.parent_id,w.child_id IS NOT NULL AS pending FROM deliveries d
-        LEFT JOIN waits w ON w.child_id=d.child_id AND w.parent_id=d.parent_id WHERE d.child_id=?`);
       return selected.map(row=>{
-        const events=recentEvents.all(row.id).reverse().map(({seq,kind,payload,at})=>({seq:Number(seq),kind,payload:JSON.parse(payload),at}));
         const attempt=row.state==="running" ? lastAttempt.get(row.id) : undefined;
-        const delivery=deliveryState.get(row.id);
-        return {taskId:row.task_id,runId:row.id,parentId:row.parent_id,role:row.role,status:row.state,createdAt:row.created_at,updatedAt:events.at(-1)?.at??null,
-          waitingFor:wait.get(row.id)?.child_id??null,activeAttempt:attempt?Number(attempt.seq):null,
-          delivery:delivery?{parentId:delivery.parent_id,status:delivery.pending?"pending":"consumed"}:null,
-          recentEvents:events,terminal:["completed","failed","cancelled","needs_review"].includes(row.state)};
+        return {taskId:row.task_id,runId:row.id,parentId:row.parent_id,role:row.role,title:row.title,status:row.state,
+          activeAttempt:attempt?Number(attempt.seq):null,createdAt:row.created_at,waitingFor:wait.get(row.id)?.child_id??null,
+          recentEvents:recentEvents.all(row.id).reverse().map(({kind,at})=>({kind,at}))};
       });
     } finally { this.db.exec("COMMIT"); }
   }

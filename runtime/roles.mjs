@@ -2,8 +2,8 @@ import { Type } from "typebox";
 
 export const taskStatusTool = {
   name: "task_status", label: "Task status",
-  description: "Read scoped task status without waking or changing workers. Use runId to select a run, tree to include descendants, or taskId to filter the results.",
-  parameters: Type.Object({ taskId: Type.Optional(Type.String()), runId: Type.Optional(Type.String()), tree: Type.Optional(Type.Boolean()) }, { additionalProperties: false }),
+  description: "Read scoped task status without waking or changing workers. Use runId to select a run, tree to include descendants, or taskId to filter results. By default the list omits completed, failed, and cancelled runs; IDs, tree: true, or includeCompleted: true include them.",
+  parameters: Type.Object({ taskId: Type.Optional(Type.String()), runId: Type.Optional(Type.String()), tree: Type.Optional(Type.Boolean()), includeCompleted: Type.Optional(Type.Boolean()) }, { additionalProperties: false }),
 };
 const readTools = ["read", "grep", "find", "ls"];
 const codingTools = ["read", "bash", "edit", "write", "grep", "find", "ls"];
@@ -57,18 +57,24 @@ export function workerPolicy(role = null) {
 
 export function parseDelegation(caller, input) {
   if (!input || typeof input !== "object" || Array.isArray(input) ||
-      !Object.hasOwn(input, "task") || Object.keys(input).some((key) => key !== "task" && key !== "role")) {
+      !Object.hasOwn(input, "task") || Object.keys(input).some((key) => !["task", "title", "role"].includes(key))) {
     throw new TypeError("Invalid delegate input");
   }
   const { task } = input;
   const role = Object.hasOwn(input, "role") ? input.role : undefined;
   if (typeof task !== "string" || !task.trim()) throw new Error("delegate requires a non-empty task");
-  if (role === undefined && caller === legacy) return { task: task.trim(), role: null };
+  const title = Object.hasOwn(input, "title") && typeof input.title === "string" ? input.title.trim() : "";
+  if (!title || title.length > 60) throw new Error("delegate requires a title of 1–60 characters after trimming");
+  return { task: task.trim(), title, role: resolveDelegationRole(caller, role) };
+}
+
+export function resolveDelegationRole(caller, role) {
+  if (role === undefined && caller === legacy) return null;
   if (role === undefined && caller.allowedTargets.length > 1) throw new Error("delegate requires an explicit role");
   const target = role === undefined ? caller.allowedTargets[0] : role;
   if (!caller.tools.includes("delegate") || typeof target !== "string" ||
       !Object.hasOwn(workers, target) || !caller.allowedTargets.includes(target)) {
     throw new Error(`Delegate role is not allowed for ${caller.display}`);
   }
-  return { task: task.trim(), role: target };
+  return target;
 }

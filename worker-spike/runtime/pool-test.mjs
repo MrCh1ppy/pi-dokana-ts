@@ -45,6 +45,7 @@ try {
     return {result:task==="parent" ? "parent recovered" : "second result",session:{sendCustomMessage:async(message)=>{
       if(task!=="parent") return;
       if(message.customType==="worker.task") {
+        assert.throws(()=>onEvent("task_status",{includeCompleted:"true"}),/Invalid task_status input/);
         initialOnEvent=onEvent;
         const firstCall=()=>onEvent("delegate",{key:"stable-child-call",task:"child"});
         race=await Promise.allSettled([
