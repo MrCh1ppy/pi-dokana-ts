@@ -1,6 +1,7 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createHost } from "./runtime/host.mjs";
-import { jester } from "./runtime/roles.mjs";
+import { delegateTool } from "./runtime/host-node.mjs";
+import { jester, taskStatusTool } from "./runtime/roles.mjs";
 
 export default function (pi: ExtensionAPI) {
   const host = createHost(pi);
@@ -11,7 +12,11 @@ export default function (pi: ExtensionAPI) {
   });
   pi.on("session_shutdown", () => host.close());
   pi.on("session_before_tree", ({ preparation }, ctx) => host.beforeTree(ctx, preparation.targetId));
-  pi.on("session_tree", (_event, ctx) => host.tree(ctx));
+  pi.on("session_tree", (_event, ctx) => {
+    // Pi restores the selected branch's historical tool loadout before this event.
+    pi.setActiveTools(jester.tools);
+    host.tree(ctx);
+  });
   pi.on("session_compact", (_event, ctx) => host.wake(ctx));
   pi.on("session_compact_failed", (_event, ctx) => host.wake(ctx));
   pi.on("model_select", (_event, ctx) => host.wake(ctx));
@@ -25,14 +30,19 @@ export default function (pi: ExtensionAPI) {
     };
   });
 
-  pi.registerCommand("alfred", {
-    description: "Submit a background task to Alfred: /alfred <task>",
-    handler(args, ctx) {
-      try {
-        ctx.ui.notify(`Task accepted: ${host.submitAlfred(ctx, args)}`, "info");
-      } catch (error) {
-        ctx.ui.notify(`pi-dokana: ${error instanceof Error ? error.message : String(error)}`, "error");
-      }
+  pi.registerTool({
+    ...delegateTool,
+    description: `Assign a background task and return its run ID immediately. Allowed roles: ${jester.allowlist.join(", ")}.`,
+    execute(callId, input, _signal, _update, ctx: ExtensionContext) {
+      const id = host.submit(ctx, callId, input);
+      return { content: [{ type: "text", text: `Task accepted: ${id}` }], details: { id }, terminate: true };
+    },
+  });
+
+  pi.registerTool({
+    ...taskStatusTool,
+    execute(_callId, input, _signal, _update, ctx: ExtensionContext) {
+      return { content: [{ type: "text", text: JSON.stringify(host.status(ctx, input)) }] };
     },
   });
 }

@@ -20,7 +20,9 @@ const provider = "kimi-coding", model = "k3-256k-dokana-test";
 const rootResult = "Alfred loopback result";
 const stages = [], serverErrors = [];
 const textOf = ({ content } = {}) => typeof content === "string" ? content : (content ?? []).map(({ text }) => text).join("");
+const jesterTools = ["delegate", "task_status"];
 const workerTools = ["bash", "edit", "find", "grep", "ls", "read", "task_status", "write"];
+const call = (id, name, args) => ({ tool_calls: [{ index: 0, id, type: "function", function: { name, arguments: JSON.stringify(args) } }] });
 const onPath = (...names) => names.some((name) => spawnSync(name, ["--version"], {
   env: { PATH: process.env.PATH }, timeout: 2000,
 }).status === 0);
@@ -58,12 +60,26 @@ function responseFor({ messages, tools, model: modelId }) {
   const user = messages.findLast(({ role }) => role === "user");
   const text = textOf(user);
   const foreground = !text.startsWith("{");
-  assert.deepEqual((tools ?? []).map((tool) => tool.function.name).sort(), foreground ? [] : workerTools);
+  assert.deepEqual((tools ?? []).map((tool) => tool.function.name).sort(), foreground ? jesterTools : workerTools);
   assert.match(textOf(messages.find(({ role }) => role === "system")), foreground ? /You are Jester/ : /You are Alfred/);
-  if (text === "please delegate this to Alfred") { stages.push("direct"); return { content: "loopback direct answer" }; }
+  if (text === "answer directly") { stages.push("direct"); return { content: "loopback direct answer" }; }
+  if (text === "please delegate this to Alfred") {
+    stages.push("Jester delegates");
+    return call("root_call", "delegate", { task: "  root input  ", role: "alfred" });
+  }
+  if (text.startsWith("check session status")) {
+    const result = messages.slice(messages.lastIndexOf(user)).find(({ role }) => role === "tool");
+    if (!result) return call("session_status", "task_status", {});
+    const rows = JSON.parse(textOf(result));
+    const expected = text.endsWith("empty") ? [] : [[text.split(" ").at(-1), "completed"]];
+    assert.deepEqual(rows.map(({ runId, status }) => [runId, status]), expected);
+    return { content: `verified: ${text}` };
+  }
   if (text.startsWith("Task ")) {
     stages.push("foreground integrates");
     assert.ok(text.endsWith(`completed:\n${rootResult}`), text);
+    const receipt = messages.find(({ role, tool_call_id }) => role === "tool" && tool_call_id === "root_call");
+    assert.equal(textOf(receipt), `Task accepted: ${text.split(" ")[1]}`);
     return { content: `foreground incorporated: ${rootResult}` };
   }
   assert.doesNotMatch(JSON.stringify(messages), /please delegate this to Alfred/);
@@ -79,7 +95,7 @@ function responseFor({ messages, tools, model: modelId }) {
   }
   if (step === calls.length) return { content: rootResult };
   const [name, args] = calls[step];
-  return { tool_calls: [{ index: 0, id: `call_${step}`, type: "function", function: { name, arguments: JSON.stringify(args) } }] };
+  return call(`call_${step}`, name, args);
 }
 
 const server = createServer(async (req, res) => {
@@ -99,7 +115,7 @@ const server = createServer(async (req, res) => {
   } catch (error) { res.writeHead(500).end(String(error)); }
 });
 
-async function rpc(name, args, action) {
+async function rpc(name, args, action, expectedScopes = 1) {
   const cwd = join(scratch, name);
   const agent = join(cwd, "agent");
   const state = join(cwd, "state");
@@ -140,7 +156,7 @@ async function rpc(name, args, action) {
   };
   try {
     await action({ response, wait });
-    assert.equal(readdirSync(state).length, 1);
+    assert.equal(readdirSync(state).length, expectedScopes);
     assert.doesNotMatch(stderr, /failed to load extension|extension error/i);
     child.stdin.end();
     const [code] = await Promise.race([exit, setTimeout(3000, [null], { ref: false })]);
@@ -163,52 +179,72 @@ try {
     copyFileSync(join(repo, file), target);
   }
   writeFileSync(probe, `export default function (pi) {
-    pi.registerCommand("dokana-probe", { handler: () => {
-      pi.appendEntry("dokana-probe:tools", { tools: pi.getActiveTools(), node: process.versions.node, bun: process.versions.bun });
+    pi.registerCommand("dokana-probe", { handler: (probe) => {
+      pi.appendEntry("dokana-probe:tools", { probe, tools: pi.getActiveTools(), node: process.versions.node, bun: process.versions.bun });
     } });
   }`);
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
-  const checkTools = async ({ response, wait }) => {
-    await response("tools", "prompt", { message: "/dokana-probe" });
-    const event = await wait((event) => event.entry?.customType === "dokana-probe:tools", "registered tools");
-    assert.deepEqual(event.entry.data.tools, []);
+  const checkTools = async ({ response, wait }, probe = "startup") => {
+    await response(probe, "prompt", { message: `/dokana-probe ${probe}` });
+    const event = await wait((event) => event.entry?.customType === "dokana-probe:tools" && event.entry.data.probe === probe, "active tools");
+    assert.deepEqual(event.entry.data.tools, jesterTools);
     assert.ok(event.entry.data.node && !event.entry.data.bun, JSON.stringify(event.entry.data));
   };
   await rpc("no-model", [], async (rpc) => {
     const { model } = await rpc.response("state", "get_state");
     assert.ok(!model || model.api === "unknown", JSON.stringify(model));
     await checkTools(rpc);
-    await rpc.response("no-submit", "prompt", { message: "/alfred unavailable" });
-    await rpc.wait((event) => event.method === "notify" && /requires a selected provider model/.test(event.message), "model required");
+    const { commands } = await rpc.response("commands", "get_commands");
+    assert.ok(!commands.some(({ name }) => name === "alfred"), "/alfred must not be registered");
   });
   await rpc("loopback", ["--model", `${provider}/${model}`], async (rpc) => {
-    const { model: selected } = await rpc.response("state", "get_state");
+    const { model: selected, sessionFile } = await rpc.response("state", "get_state");
     assert.equal(`${selected.provider}/${selected.id}`, `${provider}/${model}`);
     assert.equal(selected.baseUrl, `http://127.0.0.1:${server.address().port}/v1`);
     await checkTools(rpc);
-    const empty = await rpc.response("empty", "prompt", { message: "/alfred   " });
-    assert.equal(empty.disposition, "handled");
-    await rpc.wait((event) => event.method === "notify" && event.notifyType === "error" && event.message.includes("Usage: /alfred <task>"), "usage error");
-    assert.deepEqual(stages, []);
-    const queued = await rpc.response("alfred", "prompt", { message: "/alfred   root input   " });
-    assert.equal(queued.disposition, "handled");
+    await rpc.response("delegate", "prompt", { message: "please delegate this to Alfred" });
     const intent = await rpc.wait((event) => event.entry?.customType === "pi-dokana:request", "persisted request");
     assert.equal(intent.entry.data.task, "root input");
-    const receipt = await rpc.wait((event) => event.method === "notify" && /^Task accepted: /.test(event.message), "command receipt");
-    const result = await rpc.wait((event) => event.type === "message_end" && event.message?.customType === "pi-dokana:result", "pool result");
+    assert.equal(intent.entry.data.role, "alfred");
+    const receipt = await rpc.wait((event) => event.type === "tool_execution_end" && event.toolName === "delegate", "delegate receipt");
+    assert.equal(receipt.isError, false);
+    assert.equal(receipt.result.terminate, true);
+    const result = await rpc.wait((event, index, events) => {
+      if (event.type !== "message_end" || event.message?.customType !== "pi-dokana:result") return false;
+      assert.ok(events.slice(0, index).some(({ type }) => type === "agent_settled"), "delivery must wait for the delegate turn to settle");
+      return true;
+    }, "pool result");
     assert.deepEqual(serverErrors, []);
-    assert.equal(receipt.message, `Task accepted: ${result.message.details.id}`);
+    assert.equal(receipt.result.content[0].text, `Task accepted: ${result.message.details.id}`);
+    assert.equal(receipt.result.details.id, result.message.details.id);
     assert.equal(result.message.details.key, intent.entry.data.key);
     assert.equal(result.message.details.state, "completed");
     assert.ok(result.message.content.endsWith(rootResult));
     await rpc.wait((event) => event.type === "message_end" && event.message?.role === "assistant" &&
       JSON.stringify(event.message.content).includes(`foreground incorporated: ${rootResult}`), "foreground integration turn");
-    await rpc.wait((event) => event.type === "agent_settled", "integration settled");
-    await rpc.response("direct", "prompt", { message: "please delegate this to Alfred" });
+    const settledCount = (count) => rpc.wait((event, index, events) => event.type === "agent_settled" &&
+      events.slice(0, index + 1).filter(({ type }) => type === "agent_settled").length === count, `settled turn ${count}`);
+    await settledCount(2);
+    await rpc.response("direct", "prompt", { message: "answer directly" });
     await rpc.wait((event) => event.type === "message_end" && JSON.stringify(event.message).includes("loopback direct answer"), "direct answer");
-  });
-  assert.deepEqual(stages, [...toolStages, "foreground integrates", "direct"]);
+    await settledCount(3);
+    const checkStatus = async (expected) => {
+      const message = `check session status ${expected}`;
+      await rpc.response(`status-${expected}`, "prompt", { message });
+      await rpc.wait((event) => event.type === "message_end" && textOf(event.message) === `verified: ${message}`, message);
+    };
+    assert.equal((await rpc.response("new", "new_session")).cancelled, false);
+    await checkTools(rpc, "new-session");
+    await checkStatus("empty");
+    await settledCount(4);
+    assert.equal((await rpc.response("resume", "switch_session", { sessionPath: sessionFile })).cancelled, false);
+    await checkTools(rpc, "resumed-session");
+    await checkStatus(result.message.details.id);
+    await settledCount(5);
+    assert.deepEqual(serverErrors, []);
+  }, 2);
+  assert.deepEqual(stages, ["Jester delegates", ...toolStages, "foreground integrates", "direct"]);
   console.log(`Pi Node CLI (${provider}/${model}, loopback only): ${stages.join(" → ")}`);
   if (!hasRg) console.log("Alfred grep: offline dependency error verified (rg not on PATH)");
   if (!hasFd) console.log("Alfred find: offline dependency error verified (fd/fdfind not on PATH)");

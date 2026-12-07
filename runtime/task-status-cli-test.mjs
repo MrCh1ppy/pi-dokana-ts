@@ -23,7 +23,7 @@ const provider = "kimi-coding", model = "k3-256k";
 const serverErrors = [];
 const dStarted = Promise.withResolvers();
 const releaseD = Promise.withResolvers();
-let siblingId, rootId, callSequence = 0, dReleased = false;
+let siblingId, rootId, waitingTree, callSequence = 0, dReleased = false;
 const call = (name, args) => ({ tool_calls: [{ index: 0, id: `status-call-${++callSequence}`, type: "function",
   function: { name, arguments: JSON.stringify(args) } }] });
 const textOf = (message) => typeof message?.content === "string" ? message.content :
@@ -42,6 +42,19 @@ async function responseFor(request) {
     messages.some((a) => a.role === "assistant" && a.tool_calls?.some((c) => c.id === m.tool_call_id && c.function.name === "task_status")));
 
   if (prompt.startsWith("Task ")) return { content: `foreground integrated ${prompt}` };
+  if (prompt === "inspect branch tasks") {
+    assert.deepEqual(request.tools.map(({ function: { name } }) => name).sort(), ["delegate", "task_status"]);
+    const steps = [
+      [{}, (rows) => assert.deepEqual(rows.map(({ runId }) => runId).sort(), [siblingId, rootId].sort())],
+      [{ runId: rootId, tree: true }, (rows) => assert.deepEqual(rows, waitingTree)],
+      [{ runId: waitingTree[1].runId, tree: true, taskId: waitingTree[3].taskId }, (rows) => assert.deepEqual(rows, waitingTree.slice(-1))],
+      [{ taskId: waitingTree[3].taskId }, (rows) => assert.deepEqual(rows, [])],
+    ];
+    const results = messages.slice(messages.lastIndexOf(lastUser)).filter((m) => m.role === "tool");
+    const step = results.length;
+    if (step) steps[step - 1][1](JSON.parse(textOf(results.at(-1))));
+    return step === steps.length ? { content: "branch status verified" } : call("task_status", steps[step][0]);
+  }
 
   const initial = jsonUserMessages(messages).find((input) => typeof input.task === "string" && input.jobId);
   assert.ok(initial, `No worker task in request: ${prompt}`);
@@ -155,13 +168,18 @@ async function main() {
     journal = new Journal(file);
     const status = () => journal.status({ rootIds: [rootId], runId: rootId, tree: true });
     const before = journalSnapshot(file);
-    const waitingTree = status();
+    waitingTree = status();
     assert.deepEqual(waitingTree.map((row) => row.status), ["waiting_child", "waiting_child", "waiting_child", "running"]);
     assert.equal(waitingTree.length, 4);
     assert.deepEqual(waitingTree.map((row) => row.role), [null, null, null, null]);
     assert.equal(waitingTree[0].runId, rootId);
     assert.equal(waitingTree[3].activeAttempt > 0, true);
     assert.equal(waitingTree[2].waitingFor, waitingTree[3].runId);
+    const from = events.length;
+    send("inspect", "prompt", { message: "inspect branch tasks" });
+    await wait((e) => e.type === "message_end" && e.message?.role === "assistant" &&
+      textOf(e.message) === "branch status verified", "foreground status", from);
+    await wait((e) => e.type === "agent_settled", "status turn settled", from);
     assert.deepEqual(journalSnapshot(file), before, "status query must not write or schedule worker runs");
     assert.equal(dReleased, false, "D remains held while status is queried");
     assert.deepEqual(serverErrors, []);
@@ -180,7 +198,7 @@ async function main() {
     child.stdin.end();
     const [code] = await Promise.race([exit, setTimeout(3000, [null], { ref: false })]);
     assert.equal(code, 0, stderr);
-    console.log("Pi Node CLI task_status: legacy A→B→C→D waiting/completed, worker authorization, read-only snapshot and root integration passed");
+    console.log("Pi Node CLI task_status: foreground listing, runId/taskId/tree, legacy A→B→C→D waiting/completed, worker authorization, read-only snapshot and root integration passed");
   } finally {
     journal?.close();
     releaseD.resolve();

@@ -2,16 +2,11 @@ import { lstatSync, mkdirSync } from "node:fs";
 import { dirname, extname, join } from "node:path";
 import { createAgentSession, createExtensionRuntime, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { parseDelegation, workerPolicy } from "./roles.mjs";
+import { parseDelegation, taskStatusTool, workerPolicy } from "./roles.mjs";
 
 export const delegateTool = {
   name: "delegate", label: "Delegate",
   parameters: Type.Object({ task: Type.String({ minLength: 1 }), role: Type.Optional(Type.String({ description: "Target role ID; omit if only one is allowed" })) }, { additionalProperties: false }),
-};
-
-export const taskStatusTool = {
-  name: "task_status", label: "Task status",
-  parameters: Type.Object({ taskId: Type.Optional(Type.String()), runId: Type.Optional(Type.String()), tree: Type.Optional(Type.Boolean()) }, { additionalProperties: false }),
 };
 
 const streamMethod = (registry) => typeof registry?.streamSimple === "function" ? registry.streamSimple : registry?.stream;
@@ -64,7 +59,6 @@ export async function openHostNode({ cwd, stateDir, sessionFile, onEvent, role }
       }
     }, {
         ...taskStatusTool,
-        description: "Read status for descendants of this task without waking or changing workers.",
         async execute(_callId, input) {
           const result = await onEvent("task_status", input);
           return { content: [{ type: "text", text: JSON.stringify(result) }] };

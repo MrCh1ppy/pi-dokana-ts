@@ -1,9 +1,10 @@
-import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync } from "node:fs";
 import { resolve } from "node:path";
+import { Check } from "typebox/value";
 import { createPool } from "../worker-spike/runtime/pool.mjs";
 import { hasModelStream, openHostNode } from "./host-node.mjs";
-import { alfred, workerPolicy } from "./roles.mjs";
+import { jester, parseDelegation, taskStatusTool, workerPolicy } from "./roles.mjs";
 
 const REQUEST = "pi-dokana:request";
 const ANCHOR = "pi-dokana:anchor";
@@ -19,6 +20,12 @@ export function createHost(pi) {
   const report = (ctx, error) => ctx.ui.notify(`pi-dokana: ${String(error)}`, "error");
   const ours = (host, entry) => entry.type === "custom_message" && entry.customType === RESULT && entry.details?.owner === host.owner;
   const delivered = (host) => new Set(host.ctx.sessionManager.getEntries().filter((entry) => ours(host, entry)).map((entry) => entry.details.key));
+
+  function branchRequests(host, entries) {
+    // A request receipt can be shared with a sibling; only its latest effective anchor counts.
+    const branch = new Set(entries.map(({ id }) => id));
+    return [...host.requests].filter(([, { anchor }]) => branch.has(anchor));
+  }
 
   function review(host, branch) {
     const pending = new Map();
@@ -84,10 +91,9 @@ export function createHost(pi) {
       const entries = host.ctx.sessionManager.getBranch();
       review(host, entries);
       if (!hasModelStream(host.ctx)) return;
-      const branch = new Set(entries.map(({ id }) => id));
       const seen = delivered(host);
-      for (const [key, { id, anchor }] of host.requests) {
-        if (!branch.has(anchor) || seen.has(key)) continue;
+      for (const [key, { id }] of branchRequests(host, entries)) {
+        if (seen.has(key)) continue;
         const row = host.pool.get(id);
         if (!terminal.has(row?.state)) continue;
         const text = row.state === "completed" ? row.result : row.error;
@@ -189,10 +195,9 @@ export function createHost(pi) {
       if (!host || host.owner !== owner(ctx)) return;
       const branch = ctx.sessionManager.getBranch();
       const anchor = branch.findLast((entry) => entry.type !== "custom")?.id;
-      const entries = new Set(branch.map(({ id }) => id));
       const seen = delivered(host);
-      const keys = [...host.requests].filter(([key, request]) => !seen.has(key) &&
-        entries.has(request.anchor) && request.anchor !== anchor).map(([key]) => key);
+      const keys = branchRequests(host, branch).filter(([key, request]) => !seen.has(key) &&
+        request.anchor !== anchor).map(([key]) => key);
       if (anchor && keys.length) {
         // Freeze the latest head of the owning branch, not just the shared receipt.
         pi.appendEntry(ANCHOR, { owner: host.owner, anchor, keys });
@@ -200,30 +205,37 @@ export function createHost(pi) {
       }
       wake(ctx);
     },
-    submitAlfred(ctx, args) {
-      const task = args.trim();
-      if (!task) throw new Error("Usage: /alfred <task>");
+    submit(ctx, callId, input) {
+      const { task, role } = parseDelegation(jester, input);
       const host = active;
       if (!host || host.owner !== owner(ctx)) throw new Error("No pool for this foreground session");
-      if (host.launching || !ctx.isIdle()) throw new Error("Wait for the foreground turn to settle before using /alfred");
-      if (!hasModelStream(ctx)) throw new Error("/alfred requires a selected provider model with a model registry stream");
+      if (!hasModelStream(ctx)) throw new Error("Delegation requires a selected provider model with a model registry stream");
       const manager = ctx.sessionManager;
-      const file = manager.getSessionFile();
-      if (!file) throw new Error("/alfred requires a saved session (omit --no-session)");
-      const key = `alfred:${randomUUID()}`;
-      const role = alfred.id;
+      if (!manager.getSessionFile()) throw new Error("Delegation requires a saved session (omit --no-session)");
+      // A provider can reuse call IDs across turns; dedup by the persisted assistant call.
+      const call = manager.getBranch().findLast((entry) => entry.type === "message" && entry.message.role === "assistant" &&
+        entry.message.content.some((part) => part.type === "toolCall" && part.name === "delegate" && part.id === callId));
+      if (!call) throw new Error("Cannot locate the persisted delegate call");
+      const key = `${call.id}:${callId}`;
+      if (host.requests.has(key)) return host.pool.submit({ key, task, role }).id;
       // Write intent before enqueueing. Startup replays with the same pool key if interrupted.
       pi.appendEntry(REQUEST, { owner: host.owner, key, task, role });
       const anchor = manager.getLeafId();
-      // Pi 1.7/1.8 buffer custom entries until a fresh session has a conversation.
-      // Record the explicit user command without starting a foreground model turn.
-      if (!existsSync(file)) {
-        manager.appendMessage({ role: "user", content: [{ type: "text", text: `/alfred ${task}` }], timestamp: Date.now() });
-      }
       const { id } = host.pool.submit({ key, task, role });
       host.requests.set(key, { id, anchor });
       wake(ctx);
       return id;
+    },
+    status(ctx, input) {
+      const host = active;
+      if (!host || host.owner !== owner(ctx)) throw new Error("No status access for this foreground session");
+      if (!Check(taskStatusTool.parameters, input)) throw new TypeError("Invalid task_status input");
+      const { runId, taskId, tree } = input;
+      const branch = host.ctx.sessionManager.getBranch();
+      const rootIds = branchRequests(host, branch).map(([, { id }]) => id);
+      const rows = host.pool.status({ rootIds, runId, tree });
+      if (runId !== undefined && !rows.length) throw new Error("Unknown or unauthorized runId");
+      return taskId === undefined ? rows : rows.filter((row) => row.taskId === taskId);
     },
   };
 }

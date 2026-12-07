@@ -8,13 +8,16 @@ import { setImmediate, setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { alfred, jester, parseDelegation } from "./roles.mjs";
 
-test("neither Jester nor Alfred can use the delegation policy", () => {
-  for (const caller of [jester, alfred]) {
-    assert.deepEqual(caller.allowlist, []);
-    for (const role of [undefined, null, "alfred", "jester", "Worker", "other"]) {
-      assert.throws(() => parseDelegation(caller, { task: "must not run", role }),
-        new RegExp(`Delegate role is not allowed for ${caller.display}`));
-    }
+test("Jester can only delegate to Alfred; Alfred cannot delegate", () => {
+  assert.deepEqual(jester.allowlist, ["alfred"]);
+  assert.deepEqual(alfred.allowlist, []);
+  assert.deepEqual(parseDelegation(jester, { task: "  work  " }), { task: "work", role: "alfred" });
+  assert.deepEqual(parseDelegation(jester, { task: "work", role: "alfred" }), { task: "work", role: "alfred" });
+  for (const role of [null, "jester", "Worker", "other"]) {
+    assert.throws(() => parseDelegation(jester, { task: "must not run", role }), /Delegate role is not allowed for Jester/);
+  }
+  for (const role of [undefined, null, "alfred", "jester", "Worker", "other"]) {
+    assert.throws(() => parseDelegation(alfred, { task: "must not run", role }), /Delegate role is not allowed for Alfred/);
   }
 });
 
@@ -69,16 +72,21 @@ test("real SDK foreground, branch-local delivery, restart dedup and interrupted 
     return [session, manager];
   }
 
-  async function submit(session, task) {
-    const from = notifications.length;
-    await session.prompt(`/alfred ${task}`);
-    const [notice] = notifications.splice(from);
-    assert.equal(notice.level, "info");
-    return /^Task accepted: (.+)$/.exec(notice.text)[1];
-  }
+  const jesterTools = ["delegate", "task_status"];
   const requests = (entries) => entries.filter(({ customType }) => customType === "pi-dokana:request");
   const results = (entries) => entries.filter(({ customType }) => customType === "pi-dokana:result");
   const toolNames = (request) => request.messages.flatMap((message) => message.toolsAdded ?? []).map(({ name }) => name).sort();
+  const toolResults = (session) => session.messages.filter(({ role }) => role === "toolResult");
+  const statusCalls = (...inputs) => reply(inputs.map((input) => fauxToolCall("task_status", input)));
+  const delegate = (task) => reply(fauxToolCall("delegate", { task }, { id: "reused-call-id" }), { stopReason: "toolUse" });
+  function receiptId(session) {
+    const receipt = toolResults(session).at(-1);
+    assert.equal(receipt.toolName, "delegate");
+    assert.equal(receipt.isError, false, receipt.content[0].text);
+    assert.ok(receipt.details.id);
+    assert.equal(receipt.content[0].text, `Task accepted: ${receipt.details.id}`);
+    return receipt.details.id;
+  }
 
   const faux = fauxProvider({ provider: "dokana-host-test" });
   const [session, manager] = await foreground(faux);
@@ -86,17 +94,26 @@ test("real SDK foreground, branch-local delivery, restart dedup and interrupted 
   const [other, otherManager] = await foreground(otherFaux);
   assert.notEqual(manager.getSessionId(), otherManager.getSessionId());
   assert.equal(readdirSync(join(cwd, ".pi-dokana")).length, 2);
-  assert.deepEqual(session.getActiveToolNames(), []);
+  assert.deepEqual(session.getActiveToolNames(), jesterTools);
+  session.setActiveToolsByName([...jesterTools, "read", "bash"]); // The turn must reapply Jester's loadout.
 
-  let workerRequest, nextRequest;
+  let workerRequest, nextRequest, taskId;
   faux.setResponses([
     (request) => {
-      assert.deepEqual(toolNames(request), []);
-      assert.match(JSON.stringify(request.messages.find((message) => message.role === "system")), /You are Jester.*You have no tools/);
-      return reply("direct answer");
+      assert.deepEqual(toolNames(request), jesterTools);
+      assert.match(JSON.stringify(request.messages.find((message) => message.role === "system")), /You are Jester.*Use delegate to assign engineering work to Alfred/);
+      return reply([
+        fauxToolCall("read", { path: "package.json" }),
+        fauxToolCall("bash", { command: "printf 'must not run'" }),
+        fauxToolCall("delegate", { task: "must not run", role: "jester" }),
+      ]);
     },
+    reply("direct answer"),
+    delegate("  work in background  "),
     async (request) => { workerRequest = request; started.resolve(); await release.promise; return reply("durable worker result"); },
+    statusCalls({}),
     reply("origin continuation"),
+    () => statusCalls({}, { taskId, tree: true }, { runId, tree: true }),
     reply("sibling continuation"),
     (request) => {
       nextRequest = request;
@@ -105,21 +122,24 @@ test("real SDK foreground, branch-local delivery, restart dedup and interrupted 
       return reply("read the result");
     },
   ]);
-  await session.prompt("direct question; please delegate this to Alfred");
+  await session.prompt("direct question");
   assert.equal(session.messages.at(-1).content[0]?.text, "direct answer", session.messages.at(-1).errorMessage);
-  assert.equal(faux.state.callCount, 1);
+  const denied = toolResults(session);
+  assert.deepEqual(denied.map(({ toolName }) => toolName).sort(), ["bash", "delegate", "read"]);
+  for (const result of denied) {
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, result.toolName === "delegate" ? /Delegate role is not allowed for Jester/ : /not found|unknown tool/i);
+  }
+  assert.equal(faux.state.callCount, 2);
   assert.deepEqual(requests(manager.getEntries()), []);
-  await session.prompt("/alfred   ");
-  assert.deepEqual(notifications.pop(), { text: "pi-dokana: Usage: /alfred <task>", level: "error" });
-  assert.deepEqual(requests(manager.getEntries()), []);
-  assert.equal(faux.state.callCount, 1);
-  const shared = manager.getLeafId();
-  const runId = await submit(session, "  work in background  ");
+  await session.prompt("Please delegate this background task to Alfred");
+  const runId = receiptId(session);
   const [intent] = requests(manager.getEntries());
-  assert.match(intent.data.key, /^alfred:/);
+  assert.equal(intent.data.key, `${intent.parentId}:reused-call-id`);
   assert.equal(intent.data.task, "work in background");
   assert.equal(intent.data.role, "alfred");
   await started.promise;
+  assert.equal(results(manager.getEntries()).length, 0);
   assert.deepEqual(toolNames(workerRequest), ["bash", "edit", "find", "grep", "ls", "read", "task_status", "write"]);
   assert.match(JSON.stringify(workerRequest.messages.find((message) => message.role === "system")), /You are Alfred/);
   assert.doesNotMatch(JSON.stringify(workerRequest.messages), /Foreground-only marker/);
@@ -127,19 +147,41 @@ test("real SDK foreground, branch-local delivery, restart dedup and interrupted 
   assert.match(JSON.stringify(workerRequest.messages), /work in background/);
 
   await session.prompt("stay in origin");
+  const rows = JSON.parse(toolResults(session).at(-1).content[0].text);
+  assert.deepEqual(rows.map(({ runId, status, role }) => [runId, status, role]), [[runId, "running", "alfred"]]);
+  taskId = rows[0].taskId;
   const origin = manager.getBranch().findLast((entry) => entry.type === "message" && entry.message.role === "assistant").id;
-  await session.navigateTree(shared);
+  assert.ok(manager.getEntries().some((entry) => entry.customType === "pi-dokana:anchor" && entry.data.anchor === origin));
+  // Simulate a historical branch with coding tools enabled, sharing the original request receipt.
+  const sharedReceipt = manager.getBranch().findLast(({ message }) => message?.role === "toolResult" && message.toolName === "delegate");
+  manager.branch(sharedReceipt.id);
+  const oldLoadout = manager.appendMessage({ role: "system", content: "Old tool loadout", timestamp: Date.now(),
+    toolsAdded: session.getAllTools().filter(({ name }) => ["read", "bash"].includes(name)) });
+  manager.branch(origin);
+  await session.navigateTree(oldLoadout);
+  assert.deepEqual(session.getActiveToolNames(), jesterTools);
+  assert.ok(manager.getBranch().includes(intent));
+  assert.ok(manager.getBranch().includes(sharedReceipt));
+  assert.ok(!manager.getBranch().some(({ id }) => id === origin));
   await session.prompt("new branch");
+  const [list, filtered, unauthorized] = toolResults(session).slice(-3);
+  for (const result of [list, filtered]) {
+    assert.equal(result.isError, false);
+    assert.deepEqual(JSON.parse(result.content[0].text), []);
+  }
+  assert.equal(unauthorized.isError, true);
+  assert.match(unauthorized.content[0].text, /Unknown or unauthorized runId/);
   const sibling = manager.getLeafId();
   release.resolve();
   await finish(session); // pool finishes while the foreground is off its origin branch
   assert.equal(results(manager.getEntries()).length, 0);
   assert.equal(results(otherManager.getEntries()).length, 0);
-  assert.equal(faux.state.callCount, 4);
+  assert.equal(faux.state.callCount, 8);
 
   const [reopened, history] = await foreground(faux, SessionManager.open(manager.getSessionFile(), sessionDir, cwd));
   await setImmediate();
   assert.equal(history.getLeafId(), sibling);
+  assert.deepEqual(reopened.getActiveToolNames(), jesterTools);
   assert.equal(results(history.getEntries()).length, 0);
   await reopened.navigateTree(origin);
   await setImmediate();
@@ -148,10 +190,10 @@ test("real SDK foreground, branch-local delivery, restart dedup and interrupted 
   assert.match(result.content, /durable worker result/);
   assert.equal(result.details.id, runId);
   assert.equal(result.details.key, intent.data.key);
-  assert.equal(faux.state.callCount, 5); // the result itself woke the parent model
+  assert.equal(faux.state.callCount, 9); // the result itself woke the parent model
   assert.equal(reopened.messages.at(-1).content[0].text, "read the result");
   assert.match(JSON.stringify(nextRequest.messages), /durable worker result/);
-  assert.deepEqual(toolNames(nextRequest), []);
+  assert.deepEqual(toolNames(nextRequest), jesterTools);
   await finish(reopened);
 
   const [again, finalHistory] = await foreground(faux, SessionManager.open(manager.getSessionFile(), sessionDir, cwd));
@@ -160,7 +202,7 @@ test("real SDK foreground, branch-local delivery, restart dedup and interrupted 
   await again.navigateTree(origin);
   await setTimeout(20);
   assert.equal(results(finalHistory.getEntries()).length, 1);
-  assert.equal(faux.state.callCount, 5);
+  assert.equal(faux.state.callCount, 9);
   await finish(again);
 
   const [interrupted, crashHistory] = await foreground(faux, SessionManager.open(interruptedFile, sessionDir, cwd));
@@ -179,15 +221,17 @@ test("real SDK foreground, branch-local delivery, restart dedup and interrupted 
   assert.equal(notifications.length, 2);
   assert.match(notifications[1].text, /needs_review.*result text in the editor/);
   assert.equal(results(crashHistory.getEntries()).length, 1);
-  assert.equal(faux.state.callCount, 5); // Neither resume nor tree navigation resends the paid request.
+  assert.equal(faux.state.callCount, 9); // Neither resume nor tree navigation resends the paid request.
   await finish(interrupted);
 
   otherFaux.setResponses([
+    delegate("return a controlled error"),
     reply([], { stopReason: "error", errorMessage: "controlled stream failure" }),
     reply("handled the failure"),
   ]);
-  const failedId = await submit(other, "return a controlled error");
-  // A slash command also works before the first foreground turn; its intent is already on disk.
+  await other.prompt("Delegate a failing task");
+  const failedId = receiptId(other);
+  // Delegation on the first foreground turn persists the request on disk.
   const savedIntent = requests(SessionManager.open(otherManager.getSessionFile(), sessionDir, cwd).getEntries());
   assert.equal(savedIntent.length, 1);
   assert.equal(savedIntent[0].data.task, "return a controlled error");
@@ -202,7 +246,6 @@ test("real SDK foreground, branch-local delivery, restart dedup and interrupted 
   assert.deepEqual(errors, []);
   await finish(other);
 
-  const delegate = (task) => reply(fauxToolCall("delegate", { task }, { id: "reused-call-id" }), { stopReason: "toolUse" });
   const followUp = async (session, manager, count) => {
     for (let i = 0; i < 100 && results(manager.getBranch()).length < count; i++) await setTimeout(10);
     await session.waitForIdle();
@@ -238,13 +281,15 @@ test("real SDK foreground, branch-local delivery, restart dedup and interrupted 
     await finish(session);
   });
 
-  await t.test("durable command intent replays if interrupted before pool submission", async () => {
-    const faux = fauxProvider({ provider: "dokana-replay-command" });
+  await t.test("durable delegate intent replays if interrupted before pool submission", async () => {
+    const faux = fauxProvider({ provider: "dokana-replay-delegate" });
     const manager = SessionManager.create(cwd, sessionDir);
     const owner = createHash("sha256").update(JSON.stringify([cwd, manager.getSessionId()])).digest("hex");
-    const { key, task, role } = savedIntent[0].data;
-    manager.appendCustomEntry("pi-dokana:request", { owner, key, task, role });
-    manager.appendMessage({ role: "user", content: [{ type: "text", text: `/alfred ${task}` }], timestamp: Date.now() });
+    const task = "finish the interrupted task";
+    manager.appendMessage({ role: "user", content: [{ type: "text", text: "Delegate the task" }], timestamp: Date.now() });
+    const call = manager.appendMessage(delegate(task));
+    const key = `${call}:reused-call-id`;
+    manager.appendCustomEntry("pi-dokana:request", { owner, key, task, role: "alfred" });
     faux.setResponses([
       (request) => { assert.match(JSON.stringify(request.messages), /You are Alfred/); return reply("recovered worker intent"); },
       reply("recovered result integrated"),
@@ -254,6 +299,20 @@ test("real SDK foreground, branch-local delivery, restart dedup and interrupted 
     assert.match(result.content, /recovered worker intent/);
     assert.equal(result.details.key, key);
     assert.equal(faux.state.callCount, 2);
+    await finish(session);
+  });
+
+  await t.test("result integration can delegate again with a reused provider call ID", async () => {
+    const faux = fauxProvider({ provider: "dokana-reused-call" });
+    const [session, manager] = await foreground(faux);
+    const noticeStart = notifications.length;
+    faux.setResponses([delegate("first"), reply("first result"), delegate("second"), reply("second result"), reply("integrated both results")]);
+    await session.prompt("Delegate the first task");
+    const delivered = await followUp(session, manager, 2);
+    assert.equal(new Set(delivered.map(({ details }) => details.key)).size, 2);
+    assert.deepEqual(delivered.map(({ content }) => content.split("\n").at(-1)), ["first result", "second result"]);
+    assert.equal(session.messages.at(-1).content[0].text, "integrated both results");
+    assert.deepEqual(notifications.slice(noticeStart), []);
     await finish(session);
   });
 
