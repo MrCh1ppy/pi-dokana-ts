@@ -1,9 +1,9 @@
-import { createHash } from "node:crypto";
-import { mkdirSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { createPool } from "../worker-spike/runtime/pool.mjs";
 import { hasModelStream, openHostNode } from "./host-node.mjs";
-import { jester, parseDelegation } from "./roles.mjs";
+import { alfred, workerPolicy } from "./roles.mjs";
 
 const REQUEST = "pi-dokana:request";
 const ANCHOR = "pi-dokana:anchor";
@@ -139,7 +139,7 @@ export function createHost(pi) {
           if (entry.customType === REQUEST) {
             const { key, task, role: savedRole } = entry.data;
             // A pre-role intent may be replayed, but never with the new role's tools.
-            const role = savedRole === undefined ? null : parseDelegation(jester, { task, role: savedRole }).role;
+            const role = workerPolicy(savedRole).id;
             if (seen.has(key)) {
               const row = host.pool.byKey(key);
               if (row?.task === task && row.role === role) host.requests.set(key, { id: row.id, anchor: entry.id });
@@ -200,37 +200,30 @@ export function createHost(pi) {
       }
       wake(ctx);
     },
-    submit(ctx, callId, input) {
-      const { task, role } = parseDelegation(jester, input);
+    submitAlfred(ctx, args) {
+      const task = args.trim();
+      if (!task) throw new Error("Usage: /alfred <task>");
       const host = active;
       if (!host || host.owner !== owner(ctx)) throw new Error("No pool for this foreground session");
-      host.ctx = ctx;
-      // A provider can reuse call IDs in later turns. Scope dedup to the persisted assistant call.
-      const branch = ctx.sessionManager.getBranch();
-      const call = branch.findLast((entry) => entry.type === "message" && entry.message.role === "assistant" &&
-        entry.message.content.some((part) => part.type === "toolCall" && part.id === callId));
-      if (!call) throw new Error("Cannot locate the persisted delegate call");
-      const key = `${call.id}:${callId}`;
-      const previous = host.requests.get(key);
-      if (previous) return host.pool.submit({ key, task, role }).id;
+      if (host.launching || !ctx.isIdle()) throw new Error("Wait for the foreground turn to settle before using /alfred");
+      if (!hasModelStream(ctx)) throw new Error("/alfred requires a selected provider model with a model registry stream");
+      const manager = ctx.sessionManager;
+      const file = manager.getSessionFile();
+      if (!file) throw new Error("/alfred requires a saved session (omit --no-session)");
+      const key = `alfred:${randomUUID()}`;
+      const role = alfred.id;
       // Write intent before enqueueing. Startup replays with the same pool key if interrupted.
       pi.appendEntry(REQUEST, { owner: host.owner, key, task, role });
-      const anchor = ctx.sessionManager.getLeafId();
+      const anchor = manager.getLeafId();
+      // Pi 1.7/1.8 buffer custom entries until a fresh session has a conversation.
+      // Record the explicit user command without starting a foreground model turn.
+      if (!existsSync(file)) {
+        manager.appendMessage({ role: "user", content: [{ type: "text", text: `/alfred ${task}` }], timestamp: Date.now() });
+      }
       const { id } = host.pool.submit({ key, task, role });
       host.requests.set(key, { id, anchor });
       wake(ctx);
       return id;
-    },
-    status(ctx, input) {
-      const host = active;
-      if (!host || host.owner !== owner(ctx)) throw new Error("No status access for this foreground session");
-      if (!input || typeof input !== "object" || Array.isArray(input) || Object.keys(input).some(key => !["taskId", "runId", "tree"].includes(key)) ||
-        (input.taskId !== undefined && typeof input.taskId !== "string") || (input.runId !== undefined && typeof input.runId !== "string") ||
-        (input.tree !== undefined && typeof input.tree !== "boolean")) throw new TypeError("Invalid task_status input");
-      const rootIds = [...host.requests.values()].map(request => request.id);
-      const rows = host.pool.status({ rootIds, runId: input.runId, tree: input.tree === true });
-      if (input.runId !== undefined && !rows.length) throw new Error("Unknown or unauthorized runId");
-      return input.taskId === undefined ? rows : rows.filter(row => row.taskId === input.taskId);
     },
   };
 }

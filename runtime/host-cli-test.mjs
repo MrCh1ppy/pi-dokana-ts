@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -9,7 +9,7 @@ import { createInterface } from "node:readline";
 import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
-assert.ok(process.argv[2], 'Usage: node runtime/host-cli-test.mjs "$(command -v pi)" [--shallow]');
+assert.ok(process.argv[2], 'Usage: node runtime/host-cli-test.mjs "$(command -v pi)"');
 const pi = resolve(process.argv[2]);
 const repo = fileURLToPath(new URL("../", import.meta.url));
 const scratch = mkdtempSync(join(tmpdir(), "dokana-cli-"));
@@ -17,58 +17,69 @@ const extension = join(scratch, "standalone-extension");
 const entry = join(extension, "index.ts");
 const probe = join(scratch, "probe.ts");
 const provider = "kimi-coding", model = "k3-256k-dokana-test";
-const shallow = process.argv[3] === "--shallow";
-const rootResult = shallow ? "root loopback result" : "root incorporated: child incorporated: grandchild leaf result";
+const rootResult = "Alfred loopback result";
 const stages = [], serverErrors = [];
 const textOf = ({ content } = {}) => typeof content === "string" ? content : (content ?? []).map(({ text }) => text).join("");
-const hostTools = ["bash", "delegate", "edit", "read", "task_status", "write"];
-const workerTools = ["bash", "delegate", "edit", "find", "grep", "ls", "read", "task_status", "write"];
+const workerTools = ["bash", "edit", "find", "grep", "ls", "read", "task_status", "write"];
+const onPath = (...names) => names.some((name) => spawnSync(name, ["--version"], {
+  env: { PATH: process.env.PATH }, timeout: 2000,
+}).status === 0);
+const hasRg = onPath("rg"), hasFd = onPath("fd", "fdfind");
+const loopbackCwd = join(scratch, "loopback");
+// Use an absolute scratch path for mutations even if worker cwd handling regresses.
+const written = join(loopbackCwd, "fixtures", "written.txt");
+const calls = [
+  ["bash", { command: "printf 'dokana bash ran\\n'; pwd -P", timeout: 2 },
+    (text) => assert.equal(text.trim(), `dokana bash ran\n${realpathSync(loopbackCwd)}`)],
+  ["read", { path: "fixtures/fixture.txt" }, (text) => assert.match(text, /dokana scratch fixture/)],
+  ["write", { path: written, content: "before edit\n" }, (text) => {
+    assert.match(text, /Successfully wrote/);
+    assert.equal(readFileSync(written, "utf8"), "before edit\n");
+  }],
+  ["edit", { path: written, edits: [{ oldText: "before edit", newText: "after edit" }] }, (text) => {
+    assert.match(text, /Successfully replaced/);
+    assert.equal(readFileSync(written, "utf8"), "after edit\n");
+  }],
+  // PI_OFFLINE prevents downloading helpers. Without one, require the actual built-in's dependency error.
+  ["grep", { path: "fixtures", pattern: "after edit" }, (text) => assert.match(text,
+    hasRg ? /written\.txt:1: after edit/ : /ripgrep \(rg\) is not available and could not be downloaded/)],
+  ["find", { path: "fixtures", pattern: "fixture.txt" }, (text) => {
+    if (hasFd) assert.equal(text.trim(), "fixture.txt");
+    else assert.match(text, /fd is not available and could not be downloaded/);
+  }],
+  ["ls", { path: "fixtures" }, (text) => assert.deepEqual(text.trim().split("\n").sort(), ["fixture.txt", "written.txt"])],
+  ["task_status", { tree: true }, (text) => assert.deepEqual(JSON.parse(text), [])],
+  ["delegate", { task: "must not run", role: "alfred" }, (text) => assert.match(text, /delegate.*not found|unknown tool/i)],
+];
+const toolStages = calls.map(([name]) => `Alfred ${name === "delegate" ? "denied delegate" : name}`);
 
 function responseFor({ messages, tools, model: modelId }) {
   assert.equal(modelId, model);
   const user = messages.findLast(({ role }) => role === "user");
   const text = textOf(user);
   const foreground = !text.startsWith("{");
-  assert.deepEqual(tools.map((tool) => tool.function.name).sort(), foreground ? hostTools : workerTools);
+  assert.deepEqual((tools ?? []).map((tool) => tool.function.name).sort(), foreground ? [] : workerTools);
   assert.match(textOf(messages.find(({ role }) => role === "system")), foreground ? /You are Jester/ : /You are Alfred/);
-  const call = (name, args) => ({ tool_calls: [{ index: 0, id: `call_${stages.length}`, type: "function", function: {
-    name, arguments: JSON.stringify(args),
-  } }] });
-  if (text === "answer directly") { stages.push("direct"); return { content: "loopback direct answer" }; }
-  if (text === "call delegate now") { stages.push("foreground delegate"); return call("delegate", { task: "root input", role: "alfred" }); }
+  if (text === "please delegate this to Alfred") { stages.push("direct"); return { content: "loopback direct answer" }; }
   if (text.startsWith("Task ")) {
     stages.push("foreground integrates");
     assert.ok(text.endsWith(`completed:\n${rootResult}`), text);
-    assert.ok(messages.some(({ role, content }) => role === "tool" && JSON.stringify(content).includes("Task accepted:")));
     return { content: `foreground incorporated: ${rootResult}` };
   }
-  assert.doesNotMatch(JSON.stringify(messages), /call delegate now|answer directly/);
+  assert.doesNotMatch(JSON.stringify(messages), /please delegate this to Alfred/);
   const input = JSON.parse(text);
-  if (input.task === "root input" && !stages.includes("root")) {
-    assert.equal(input.parentId, null);
-    stages.push("root");
-    return shallow ? { content: rootResult } : call("delegate", { task: "child input" });
+  assert.equal(input.task, "root input");
+  assert.equal(input.parentId, null);
+  const results = messages.filter(({ role }) => role === "tool");
+  const step = results.length;
+  assert.ok(step <= calls.length);
+  if (step) {
+    calls[step - 1][2](textOf(results.at(-1)));
+    stages.push(toolStages[step - 1]);
   }
-  if (input.task === "child input" && !stages.includes("child")) {
-    assert.equal(typeof input.parentId, "string");
-    stages.push("child");
-    return call("delegate", { task: "grandchild input", role: "alfred" });
-  }
-  if (input.task === "grandchild input") {
-    const read = messages.findLast(({ role }) => role === "tool");
-    if (!read) return call("read", { path: "fixture.txt" });
-    assert.match(textOf(read), /dokana scratch fixture/);
-    stages.push("grandchild");
-    return { content: "grandchild leaf result" };
-  }
-  assert.ok(input.result, `Expected worker.event on resume, got ${text}`);
-  const task = messages.find((message) => message.role === "user" && textOf(message).includes('"task"'));
-  const initial = JSON.parse(textOf(task));
-  assert.equal(input.parentId, initial.jobId);
-  const isChild = initial.task === "child input";
-  assert.equal(input.result, isChild ? "grandchild leaf result" : "child incorporated: grandchild leaf result");
-  stages.push(isChild ? "child integrates" : "root integrates");
-  return { content: `${isChild ? "child" : "root"} incorporated: ${input.result}` };
+  if (step === calls.length) return { content: rootResult };
+  const [name, args] = calls[step];
+  return { tool_calls: [{ index: 0, id: `call_${step}`, type: "function", function: { name, arguments: JSON.stringify(args) } }] };
 }
 
 const server = createServer(async (req, res) => {
@@ -93,7 +104,8 @@ async function rpc(name, args, action) {
   const agent = join(cwd, "agent");
   const state = join(cwd, "state");
   mkdirSync(agent, { recursive: true });
-  writeFileSync(join(cwd, "fixture.txt"), "dokana scratch fixture\n");
+  mkdirSync(join(cwd, "fixtures"));
+  writeFileSync(join(cwd, "fixtures", "fixture.txt"), "dokana scratch fixture\n");
   if (args.length) writeFileSync(join(agent, "models.json"), JSON.stringify({ providers: { [provider]: {
     baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: "openai-completions", apiKey: "local-test-placeholder",
     models: ["k3-256k", model].map((id) => ({ id, name: id, contextWindow: 262144, maxTokens: 512 })),
@@ -160,36 +172,46 @@ try {
   const checkTools = async ({ response, wait }) => {
     await response("tools", "prompt", { message: "/dokana-probe" });
     const event = await wait((event) => event.entry?.customType === "dokana-probe:tools", "registered tools");
-    assert.deepEqual(event.entry.data.tools.sort(), hostTools);
+    assert.deepEqual(event.entry.data.tools, []);
     assert.ok(event.entry.data.node && !event.entry.data.bun, JSON.stringify(event.entry.data));
   };
   await rpc("no-model", [], async (rpc) => {
     const { model } = await rpc.response("state", "get_state");
     assert.ok(!model || model.api === "unknown", JSON.stringify(model));
     await checkTools(rpc);
+    await rpc.response("no-submit", "prompt", { message: "/alfred unavailable" });
+    await rpc.wait((event) => event.method === "notify" && /requires a selected provider model/.test(event.message), "model required");
   });
   await rpc("loopback", ["--model", `${provider}/${model}`], async (rpc) => {
     const { model: selected } = await rpc.response("state", "get_state");
     assert.equal(`${selected.provider}/${selected.id}`, `${provider}/${model}`);
     assert.equal(selected.baseUrl, `http://127.0.0.1:${server.address().port}/v1`);
     await checkTools(rpc);
-    await rpc.response("direct", "prompt", { message: "answer directly" });
-    await rpc.wait((event) => event.type === "agent_settled", "direct turn settled");
-    await rpc.wait((event) => event.type === "message_end" && JSON.stringify(event.message).includes("loopback direct answer"), "direct answer");
-    await rpc.response("delegate", "prompt", { message: "call delegate now" });
-    const receipt = await rpc.wait((event) => event.type === "tool_execution_end" && event.toolName === "delegate" && !event.isError, "delegate receipt");
-    assert.equal(receipt.result.terminate, true);
-    assert.match(receipt.result.content[0].text, /^Task accepted: /);
+    const empty = await rpc.response("empty", "prompt", { message: "/alfred   " });
+    assert.equal(empty.disposition, "handled");
+    await rpc.wait((event) => event.method === "notify" && event.notifyType === "error" && event.message.includes("Usage: /alfred <task>"), "usage error");
+    assert.deepEqual(stages, []);
+    const queued = await rpc.response("alfred", "prompt", { message: "/alfred   root input   " });
+    assert.equal(queued.disposition, "handled");
+    const intent = await rpc.wait((event) => event.entry?.customType === "pi-dokana:request", "persisted request");
+    assert.equal(intent.entry.data.task, "root input");
+    const receipt = await rpc.wait((event) => event.method === "notify" && /^Task accepted: /.test(event.message), "command receipt");
     const result = await rpc.wait((event) => event.type === "message_end" && event.message?.customType === "pi-dokana:result", "pool result");
     assert.deepEqual(serverErrors, []);
-    assert.equal(result.message.details.id, receipt.result.details.id);
+    assert.equal(receipt.message, `Task accepted: ${result.message.details.id}`);
+    assert.equal(result.message.details.key, intent.entry.data.key);
+    assert.equal(result.message.details.state, "completed");
     assert.ok(result.message.content.endsWith(rootResult));
     await rpc.wait((event) => event.type === "message_end" && event.message?.role === "assistant" &&
       JSON.stringify(event.message.content).includes(`foreground incorporated: ${rootResult}`), "foreground integration turn");
+    await rpc.wait((event) => event.type === "agent_settled", "integration settled");
+    await rpc.response("direct", "prompt", { message: "please delegate this to Alfred" });
+    await rpc.wait((event) => event.type === "message_end" && JSON.stringify(event.message).includes("loopback direct answer"), "direct answer");
   });
-  assert.deepEqual(stages, ["direct", "foreground delegate", "root",
-    ...(shallow ? [] : ["child", "grandchild", "child integrates", "root integrates"]), "foreground integrates"]);
+  assert.deepEqual(stages, [...toolStages, "foreground integrates", "direct"]);
   console.log(`Pi Node CLI (${provider}/${model}, loopback only): ${stages.join(" → ")}`);
+  if (!hasRg) console.log("Alfred grep: offline dependency error verified (rg not on PATH)");
+  if (!hasFd) console.log("Alfred find: offline dependency error verified (fd/fdfind not on PATH)");
 } finally {
   server.close();
   rmSync(scratch, { recursive: true, force: true });
