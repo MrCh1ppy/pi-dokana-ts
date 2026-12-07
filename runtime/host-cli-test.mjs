@@ -6,6 +6,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
+import { DatabaseSync } from "node:sqlite";
 import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
@@ -17,11 +18,18 @@ const extension = join(scratch, "standalone-extension");
 const entry = join(extension, "index.ts");
 const probe = join(scratch, "probe.ts");
 const provider = "kimi-coding", model = "k3-256k-dokana-test";
-const rootResult = "Alfred loopback result";
+const childRoles = ["oracle", "explorer", "low-worker"];
+const childResults = ["oracle evidence", "explorer evidence", "low worker implemented"];
+const rootResult = `Alfred loopback result: ${childResults.join("; ")}`;
+const runIds = {};
 const stages = [], serverErrors = [];
 const textOf = ({ content } = {}) => typeof content === "string" ? content : (content ?? []).map(({ text }) => text).join("");
 const jesterTools = ["delegate", "task_status"];
-const workerTools = ["bash", "edit", "find", "grep", "ls", "read", "task_status", "write"];
+const codingTools = ["bash", "edit", "find", "grep", "ls", "read", "task_status", "write"];
+const readTools = ["find", "grep", "ls", "read", "task_status"];
+const toolsByRole = { alfred: [...codingTools, "delegate"].sort(), oracle: readTools,
+  explorer: ["bash", ...readTools], "low-worker": codingTools };
+const display = { alfred: "Alfred", oracle: "Oracle", explorer: "Explorer", "low-worker": "Low Worker" };
 const call = (id, name, args) => ({ tool_calls: [{ index: 0, id, type: "function", function: { name, arguments: JSON.stringify(args) } }] });
 const onPath = (...names) => names.some((name) => spawnSync(name, ["--version"], {
   env: { PATH: process.env.PATH }, timeout: 2000,
@@ -30,10 +38,16 @@ const hasRg = onPath("rg"), hasFd = onPath("fd", "fdfind");
 const loopbackCwd = join(scratch, "loopback");
 // Use an absolute scratch path for mutations even if worker cwd handling regresses.
 const written = join(loopbackCwd, "fixtures", "written.txt");
-const calls = [
+const read = ["read", { path: "fixtures/fixture.txt" }, (text) => assert.match(text, /dokana scratch fixture/)];
+const statusEmpty = ["task_status", { tree: true }, (text) => assert.deepEqual(JSON.parse(text), [])];
+const deny = (name, args, pattern = /not found|unknown tool/i) => [name, args, (text) => assert.match(text, pattern), true];
+const forbiddenDelegate = deny("delegate", { task: "must not run", role: "oracle" });
+const forbiddenEdit = deny("edit", { path: written, edits: [{ oldText: "after edit", newText: "forbidden edit" }] });
+const forbiddenWrite = deny("write", { path: written, content: "forbidden write\n" });
+const calls = { alfred: [
   ["bash", { command: "printf 'dokana bash ran\\n'; pwd -P", timeout: 2 },
     (text) => assert.equal(text.trim(), `dokana bash ran\n${realpathSync(loopbackCwd)}`)],
-  ["read", { path: "fixtures/fixture.txt" }, (text) => assert.match(text, /dokana scratch fixture/)],
+  read,
   ["write", { path: written, content: "before edit\n" }, (text) => {
     assert.match(text, /Successfully wrote/);
     assert.equal(readFileSync(written, "utf8"), "before edit\n");
@@ -50,25 +64,63 @@ const calls = [
     else assert.match(text, /fd is not available and could not be downloaded/);
   }],
   ["ls", { path: "fixtures" }, (text) => assert.deepEqual(text.trim().split("\n").sort(), ["fixture.txt", "written.txt"])],
-  ["task_status", { tree: true }, (text) => assert.deepEqual(JSON.parse(text), [])],
-  ["delegate", { task: "must not run", role: "alfred" }, (text) => assert.match(text, /delegate.*not found|unknown tool/i)],
-];
-const toolStages = calls.map(([name]) => `Alfred ${name === "delegate" ? "denied delegate" : name}`);
+  statusEmpty,
+  ...["deep-worker", "jester", "alfred"].map((role) =>
+    deny("delegate", { task: "must not run", role }, /Delegate role is not allowed for Alfred/)),
+  deny("delegate", { task: "must not run" }, /delegate requires an explicit role/),
+], oracle: [read, statusEmpty, deny("bash", { command: "printf 'must not run'" }), forbiddenEdit, forbiddenWrite, forbiddenDelegate],
+explorer: [read, ["bash", { command: "pwd -P", timeout: 2 }, (text) => assert.equal(text.trim(), realpathSync(loopbackCwd))],
+  statusEmpty, forbiddenEdit, forbiddenWrite, forbiddenDelegate],
+"low-worker": [["edit", { path: written, edits: [{ oldText: "after edit", newText: childResults[2] }] }, (text) => {
+  assert.match(text, /Successfully replaced/);
+  assert.equal(readFileSync(written, "utf8"), `${childResults[2]}\n`);
+}], statusEmpty, forbiddenDelegate] };
+const toolStage = (role, [name, args, , denied]) => `${role} ${denied ? "denied " : ""}${name}` +
+  (role === "alfred" && denied ? ` (${args.role ?? "omitted role"})` : "");
+
+function checkTree(text, roles) {
+  const rows = JSON.parse(text);
+  assert.deepEqual(rows.map(({ role, runId, parentId, status, delivery }) => [role, runId, parentId, status, delivery?.status]),
+    roles.map((role) => role === "alfred" ? [role, runIds.alfred, null, "completed", undefined] :
+      [role, runIds[role], runIds.alfred, "completed", "consumed"]));
+}
+
+function tryCalls(role, results) {
+  const script = calls[role];
+  const step = results.length;
+  assert.ok(step <= script.length);
+  if (step) {
+    script[step - 1][2](textOf(results.at(-1)));
+    stages.push(toolStage(role, script[step - 1]));
+  }
+  if (step < script.length) return call(`${role}_${step}`, ...script[step].slice(0, 2));
+}
+
+function assignChild(index) {
+  const role = childRoles[index];
+  stages.push(`alfred assigns ${role}`);
+  // Some providers reuse call IDs across turns. These must still create distinct children.
+  return call("reused_child_call", "delegate", { task: `child ${role}`, role });
+}
 
 function responseFor({ messages, tools, model: modelId }) {
   assert.equal(modelId, model);
   const user = messages.findLast(({ role }) => role === "user");
+  const firstUser = messages.find(({ role }) => role === "user");
   const text = textOf(user);
   const foreground = !text.startsWith("{");
-  assert.deepEqual((tools ?? []).map((tool) => tool.function.name).sort(), foreground ? jesterTools : workerTools);
-  assert.match(textOf(messages.find(({ role }) => role === "system")), foreground ? /You are Jester/ : /You are Alfred/);
+  const initial = foreground ? undefined : JSON.parse(textOf(firstUser));
+  const workerRole = initial?.task === "root input" ? "alfred" : initial?.task.split(" ").at(-1);
+  assert.deepEqual((tools ?? []).map((tool) => tool.function.name).sort(), foreground ? jesterTools : toolsByRole[workerRole]);
+  assert.match(textOf(messages.find(({ role }) => role === "system")), new RegExp(`You are ${foreground ? "Jester" : display[workerRole]}`));
+  const results = messages.slice(messages.lastIndexOf(user)).filter(({ role }) => role === "tool");
   if (text === "answer directly") { stages.push("direct"); return { content: "loopback direct answer" }; }
   if (text === "please delegate this to Alfred") {
     stages.push("Jester delegates");
     return call("root_call", "delegate", { task: "  root input  ", role: "alfred" });
   }
   if (text.startsWith("check session status")) {
-    const result = messages.slice(messages.lastIndexOf(user)).find(({ role }) => role === "tool");
+    const [result] = results;
     if (!result) return call("session_status", "task_status", {});
     const rows = JSON.parse(textOf(result));
     const expected = text.endsWith("empty") ? [] : [[text.split(" ").at(-1), "completed"]];
@@ -76,26 +128,60 @@ function responseFor({ messages, tools, model: modelId }) {
     return { content: `verified: ${text}` };
   }
   if (text.startsWith("Task ")) {
-    stages.push("foreground integrates");
     assert.ok(text.endsWith(`completed:\n${rootResult}`), text);
+    assert.equal(text.split(" ")[1], runIds.alfred);
     const receipt = messages.find(({ role, tool_call_id }) => role === "tool" && tool_call_id === "root_call");
     assert.equal(textOf(receipt), `Task accepted: ${text.split(" ")[1]}`);
+    if (!results.length) return call("jester_tree", "task_status", { runId: runIds.alfred, tree: true });
+    checkTree(textOf(results[0]), ["alfred", ...childRoles]);
+    stages.push("Jester three-level tree and integration");
     return { content: `foreground incorporated: ${rootResult}` };
   }
   assert.doesNotMatch(JSON.stringify(messages), /please delegate this to Alfred/);
-  const input = JSON.parse(text);
-  assert.equal(input.task, "root input");
-  assert.equal(input.parentId, null);
-  const results = messages.filter(({ role }) => role === "tool");
-  const step = results.length;
-  assert.ok(step <= calls.length);
-  if (step) {
-    calls[step - 1][2](textOf(results.at(-1)));
-    stages.push(toolStages[step - 1]);
+  runIds[workerRole] ??= initial.jobId;
+  assert.equal(initial.jobId, runIds[workerRole]);
+  assert.equal(initial.parentId, workerRole === "alfred" ? null : runIds.alfred);
+  if (workerRole !== "alfred") {
+    assert.equal(initial.task, `child ${workerRole}`);
+    assert.equal(readFileSync(written, "utf8"), workerRole === "low-worker" && results.length ? `${childResults[2]}\n` : "after edit\n");
+    return tryCalls(workerRole, results) ?? { content: childResults[childRoles.indexOf(workerRole)] };
   }
-  if (step === calls.length) return { content: rootResult };
-  const [name, args] = calls[step];
-  return call(`call_${step}`, name, args);
+  if (user === firstUser) return tryCalls("alfred", results) ?? assignChild(0);
+
+  const deliveries = messages.filter((m) => m.role === "user" && m !== firstUser);
+  const seen = childRoles.slice(0, deliveries.length);
+  assert.deepEqual(deliveries.map((m) => JSON.parse(textOf(m))), seen.map((role, i) => ({
+    type: "completed", jobId: runIds[role], parentId: runIds.alfred, result: childResults[i], error: null,
+  })));
+  if (!results.length) return call(`alfred_tree_${seen.length}`, "task_status", { tree: true });
+  checkTree(textOf(results[0]), seen);
+  stages.push(`alfred consumes ${seen.at(-1)}`);
+  return seen.length === childRoles.length ? { content: rootResult } : assignChild(seen.length);
+}
+
+function checkJournal() {
+  const state = join(loopbackCwd, "state");
+  const scope = readdirSync(state).find((dir) => readdirSync(join(state, dir)).includes("nodes"));
+  const db = new DatabaseSync(join(state, scope, "journal.sqlite"), { readOnly: true });
+  try {
+    const runs = db.prepare("SELECT id, role, parent_id, session_file, state FROM runs ORDER BY rowid").all();
+    assert.deepEqual(runs.map(({ id, role, parent_id, state }) => [id, role, parent_id, state]),
+      ["alfred", ...childRoles].map((role) => [runIds[role], role, role === "alfred" ? null : runIds.alfred, "completed"]));
+    const delivered = db.prepare("SELECT event FROM deliveries ORDER BY rowid").all().map(({ event }) => JSON.parse(event));
+    assert.deepEqual(delivered.map(({ jobId, result }) => [jobId, result]), childRoles.map((role, i) => [runIds[role], childResults[i]]));
+    const attempts = db.prepare("SELECT run_id, payload FROM events WHERE kind='attempt_started' ORDER BY seq").all();
+    assert.deepEqual(attempts.map(({ run_id, payload }) => [run_id, JSON.parse(payload).childId]),
+      [[runIds.alfred, null], ...childRoles.flatMap((role) => [[runIds[role], null], [runIds.alfred, runIds[role]]])]);
+    for (const { role, session_file } of runs) {
+      const entries = readFileSync(session_file, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+      const denied = entries.map(({ message }) => message).filter((m) => m?.role === "toolResult" && m.isError);
+      assert.deepEqual(denied.map(({ toolName }) => toolName), calls[role].filter((step) => step[3]).map(([name]) => name));
+      const injected = entries.filter(({ type }) => type === "custom_message");
+      assert.deepEqual(injected.map(({ customType }) => customType), role === "alfred" ?
+        ["worker.task", ...childRoles.map(() => "worker.event")] : ["worker.task"]);
+      if (role === "alfred") assert.deepEqual(injected.slice(1).map(({ details }) => details), delivered);
+    }
+  } finally { db.close(); }
 }
 
 const server = createServer(async (req, res) => {
@@ -244,7 +330,10 @@ try {
     await settledCount(5);
     assert.deepEqual(serverErrors, []);
   }, 2);
-  assert.deepEqual(stages, ["Jester delegates", ...toolStages, "foreground integrates", "direct"]);
+  checkJournal();
+  assert.deepEqual(stages, ["Jester delegates", ...calls.alfred.map((step) => toolStage("alfred", step)),
+    ...childRoles.flatMap((role) => [`alfred assigns ${role}`, ...calls[role].map((step) => toolStage(role, step)), `alfred consumes ${role}`]),
+    "Jester three-level tree and integration", "direct"]);
   console.log(`Pi Node CLI (${provider}/${model}, loopback only): ${stages.join(" → ")}`);
   if (!hasRg) console.log("Alfred grep: offline dependency error verified (rg not on PATH)");
   if (!hasFd) console.log("Alfred find: offline dependency error verified (fd/fdfind not on PATH)");

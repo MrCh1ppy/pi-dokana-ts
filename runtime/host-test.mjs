@@ -6,19 +6,38 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { setImmediate, setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { alfred, jester, parseDelegation } from "./roles.mjs";
+import { alfred, jester, parseDelegation, workerPolicy } from "./roles.mjs";
 
-test("Jester can only delegate to Alfred; Alfred cannot delegate", () => {
-  assert.deepEqual(jester.allowlist, ["alfred"]);
-  assert.deepEqual(alfred.allowlist, []);
-  assert.deepEqual(parseDelegation(jester, { task: "  work  " }), { task: "work", role: "alfred" });
-  assert.deepEqual(parseDelegation(jester, { task: "work", role: "alfred" }), { task: "work", role: "alfred" });
-  for (const role of [null, "jester", "Worker", "other"]) {
-    assert.throws(() => parseDelegation(jester, { task: "must not run", role }), /Delegate role is not allowed for Jester/);
+test("exact role tool and delegation matrix, including closed deep-worker and legacy", () => {
+  const read = ["read", "grep", "find", "ls"];
+  const coding = [...read, "bash", "edit", "write"];
+  const matrix = [
+    [jester, ["delegate"], ["alfred"]],
+    [alfred, [...coding, "delegate"], ["explorer", "oracle", "low-worker", "medium-worker", "frontend-worker"]],
+    [workerPolicy("oracle"), read, []],
+    [workerPolicy("explorer"), [...read, "bash"], []],
+    ...["low-worker", "medium-worker", "frontend-worker", "deep-worker"].map((role) => [workerPolicy(role), coding, []]),
+    [workerPolicy(null), ["delegate"], []],
+  ];
+  const targets = [...matrix.map(([policy]) => policy.id), "unknown", "constructor", "__proto__", ["alfred"], 42];
+  for (const [policy, tools, allowedTargets] of matrix) {
+    assert.deepEqual([...policy.tools].sort(), [...tools, "task_status"].sort(), policy.display);
+    assert.deepEqual(policy.allowedTargets, allowedTargets);
+    for (const role of targets) {
+      const assign = () => parseDelegation(policy, { task: "  work  ", role });
+      if (allowedTargets.includes(role)) assert.deepEqual(assign(), { task: "work", role });
+      else assert.throws(assign, new RegExp(`Delegate role is not allowed for ${policy.display}`));
+    }
+    const implicit = () => parseDelegation(policy, { task: "  work  " });
+    if (policy === jester || policy.id === null) {
+      assert.deepEqual(implicit(), { task: "work", role: policy === jester ? "alfred" : null });
+    } else assert.throws(implicit, /explicit role|role is not allowed/);
   }
-  for (const role of [undefined, null, "alfred", "jester", "Worker", "other"]) {
-    assert.throws(() => parseDelegation(alfred, { task: "must not run", role }), /Delegate role is not allowed for Alfred/);
+  for (const role of ["jester", "constructor", "__proto__", ["oracle"]]) {
+    assert.throws(() => workerPolicy(role), /Unsupported worker role/);
   }
+  assert.throws(() => parseDelegation(alfred, { task: " ", role: "oracle" }), /non-empty task/);
+  assert.throws(() => parseDelegation(alfred, { task: "work", role: "oracle", caller: "jester" }), /Invalid delegate input/);
 });
 
 test("real SDK foreground, branch-local delivery, restart dedup and interrupted follow-up", { timeout: 15000 }, async (t) => {
@@ -140,7 +159,7 @@ test("real SDK foreground, branch-local delivery, restart dedup and interrupted 
   assert.equal(intent.data.role, "alfred");
   await started.promise;
   assert.equal(results(manager.getEntries()).length, 0);
-  assert.deepEqual(toolNames(workerRequest), ["bash", "edit", "find", "grep", "ls", "read", "task_status", "write"]);
+  assert.deepEqual(toolNames(workerRequest), ["bash", "delegate", "edit", "find", "grep", "ls", "read", "task_status", "write"]);
   assert.match(JSON.stringify(workerRequest.messages.find((message) => message.role === "system")), /You are Alfred/);
   assert.doesNotMatch(JSON.stringify(workerRequest.messages), /Foreground-only marker/);
   assert.ok(!JSON.stringify(workerRequest.messages).includes("direct question"));
@@ -300,6 +319,16 @@ test("real SDK foreground, branch-local delivery, restart dedup and interrupted 
     assert.equal(result.details.key, key);
     assert.equal(faux.state.callCount, 2);
     await finish(session);
+  });
+
+  await t.test("a registered specialist is not a valid foreground replay target", async () => {
+    const { createHost } = await import("./host.mjs");
+    for (const role of ["oracle", "deep-worker"]) {
+      const manager = SessionManager.create(cwd, sessionDir);
+      const owner = createHash("sha256").update(JSON.stringify([cwd, manager.getSessionId()])).digest("hex");
+      manager.appendCustomEntry("pi-dokana:request", { owner, key: "invalid-target", task: "must not run", role });
+      await assert.rejects(createHost({}).open({ cwd, sessionManager: manager }), /Delegate role is not allowed for Jester/);
+    }
   });
 
   await t.test("result integration can delegate again with a reused provider call ID", async () => {

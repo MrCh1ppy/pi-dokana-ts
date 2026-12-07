@@ -3,8 +3,8 @@ import { mkdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { Check } from "typebox/value";
 import { createPool } from "../worker-spike/runtime/pool.mjs";
-import { hasModelStream, openHostNode } from "./host-node.mjs";
-import { jester, parseDelegation, taskStatusTool, workerPolicy } from "./roles.mjs";
+import { delegateKey, hasModelStream, openHostNode } from "./host-node.mjs";
+import { jester, parseDelegation, taskStatusTool } from "./roles.mjs";
 
 const REQUEST = "pi-dokana:request";
 const ANCHOR = "pi-dokana:anchor";
@@ -145,7 +145,7 @@ export function createHost(pi) {
           if (entry.customType === REQUEST) {
             const { key, task, role: savedRole } = entry.data;
             // A pre-role intent may be replayed, but never with the new role's tools.
-            const role = workerPolicy(savedRole).id;
+            const role = savedRole == null ? null : parseDelegation(jester, { task, role: savedRole }).role;
             if (seen.has(key)) {
               const row = host.pool.byKey(key);
               if (row?.task === task && row.role === role) host.requests.set(key, { id: row.id, anchor: entry.id });
@@ -212,11 +212,7 @@ export function createHost(pi) {
       if (!hasModelStream(ctx)) throw new Error("Delegation requires a selected provider model with a model registry stream");
       const manager = ctx.sessionManager;
       if (!manager.getSessionFile()) throw new Error("Delegation requires a saved session (omit --no-session)");
-      // A provider can reuse call IDs across turns; dedup by the persisted assistant call.
-      const call = manager.getBranch().findLast((entry) => entry.type === "message" && entry.message.role === "assistant" &&
-        entry.message.content.some((part) => part.type === "toolCall" && part.name === "delegate" && part.id === callId));
-      if (!call) throw new Error("Cannot locate the persisted delegate call");
-      const key = `${call.id}:${callId}`;
+      const key = delegateKey(manager, callId);
       if (host.requests.has(key)) return host.pool.submit({ key, task, role }).id;
       // Write intent before enqueueing. Startup replays with the same pool key if interrupted.
       pi.appendEntry(REQUEST, { owner: host.owner, key, task, role });

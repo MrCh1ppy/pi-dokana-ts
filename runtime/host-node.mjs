@@ -9,6 +9,14 @@ export const delegateTool = {
   parameters: Type.Object({ task: Type.String({ minLength: 1 }), role: Type.Optional(Type.String({ description: "Target role ID; omit if only one is allowed" })) }, { additionalProperties: false }),
 };
 
+export function delegateKey(manager, callId) {
+  // A provider can reuse call IDs across turns; dedup by the persisted assistant call.
+  const call = manager.getBranch().findLast((entry) => entry.type === "message" && entry.message.role === "assistant" &&
+    entry.message.content.some((part) => part.type === "toolCall" && part.name === "delegate" && part.id === callId));
+  if (!call) throw new Error("Cannot locate the persisted delegate call");
+  return `${call.id}:${callId}`;
+}
+
 const streamMethod = (registry) => typeof registry?.streamSimple === "function" ? registry.streamSimple : registry?.stream;
 export const hasModelStream = (ctx) => !!ctx?.model && !["unknown", "pi-virtual"].includes(ctx.model.api) &&
   typeof streamMethod(ctx.modelRegistry) === "function";
@@ -52,9 +60,10 @@ export async function openHostNode({ cwd, stateDir, sessionFile, onEvent, role }
     customTools: [{
       ...delegateTool,
       description: "Queue one child task. Continue when the pool returns its result." +
-        (policy.allowlist.length ? ` Allowed roles: ${policy.allowlist.join(", ")}.` : ""),
+        (policy.allowedTargets.length ? ` Allowed roles: ${policy.allowedTargets.join(", ")}.` : ""),
       async execute(callId, input) {
-        const receipt = await onEvent("delegate", { key: callId, ...parseDelegation(policy, input) });
+        const assignment = parseDelegation(policy, input);
+        const receipt = await onEvent("delegate", { key: delegateKey(sessionManager, callId), ...assignment });
         return { content: [{ type: "text", text: JSON.stringify(receipt) }], details: receipt, terminate: true };
       }
     }, {
@@ -65,6 +74,8 @@ export async function openHostNode({ cwd, stateDir, sessionFile, onEvent, role }
         },
     }].filter((tool) => policy.tools.includes(tool.name)),
   });
+  // Replay restores history, not authority over the current tool loadout.
+  session.setActiveToolsByName(policy.tools);
   return { restored, session: {
     sessionFile: session.sessionFile,
     get messages() { return session.messages; },

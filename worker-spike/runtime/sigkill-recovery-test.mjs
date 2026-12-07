@@ -27,12 +27,13 @@ if(process.argv[2]==="worker") {
   const count=(key)=>{const data=existsSync(countsPath)?JSON.parse(readFileSync(countsPath,"utf8")):{};data[key]=(data[key]??0)+1;writeFileSync(countsPath,JSON.stringify(data));};
   const controlled=(request)=>{
     const encoded=JSON.stringify(request.messages);
-     assert.doesNotMatch(encoded,/You are Alfred/);
-    assert.deepEqual(request.messages.flatMap(m=>m.toolsAdded??[]).map(t=>t.name).sort(),
-       ["delegate","task_status"]);
+    const oracle=encoded.includes("You are Oracle");
+    if(!oracle) assert.match(encoded,/You are Alfred/);
+    assert.deepEqual(request.messages.flatMap(m=>m.toolsAdded??[]).map(t=>t.name).sort(),oracle ?
+      ["find","grep","ls","read","task_status"] : ["bash","delegate","edit","find","grep","ls","read","task_status","write"]);
     if(encoded.includes("RESULT_C_SENTINEL")){if(!existsSync(join(stateDir,"consumed"))){writeFileSync(join(stateDir,"consumed"),"yes");count("parentConsumesC");}return reply("B_USED_C_RESULT");}
-    if(encoded.includes("TASK_C_SENTINEL"))return reply("RESULT_C_SENTINEL");
-    return reply(fauxToolCall("delegate",{task:"TASK_C_SENTINEL"}));
+    if(oracle){assert.match(encoded,/TASK_C_SENTINEL/);return reply("RESULT_C_SENTINEL");}
+    return reply(fauxToolCall("delegate",{task:"TASK_C_SENTINEL",role:"oracle"}));
   };
   faux.setResponses(Array.from({length:32},()=>controlled));
   const checkpoint=(name,id)=>{
@@ -48,7 +49,7 @@ if(process.argv[2]==="worker") {
     if(mode==="active-crash"&&row?.task==="TASK_UNCERTAIN"&&row.state==="running") checkpoint("active-running",row.id);
   }});
   let id;
-   if(mode==="crash") id=pool.submit({key:"stable-B",task:"TASK_B_SENTINEL"}).id;
+   if(mode==="crash") id=pool.submit({key:"stable-B",task:"TASK_B_SENTINEL",role:"alfred"}).id;
   else if(mode==="active-crash") id=pool.submit({key:"uncertain-run",task:"TASK_UNCERTAIN"}).id;
   else {const journal=new Journal(join(stateDir,"journal.sqlite"));id=journal.rootByKey("stable-B");journal.close();}
   if(mode==="inspect") {const uncertain=new Journal(join(stateDir,"journal.sqlite"));const uncertainId=uncertain.rootByKey("uncertain-run");uncertain.close();await pool.start();writeFileSync(join(signals,"uncertain.json"),JSON.stringify(pool.get(uncertainId)));await pool.close();process.exit(0);}
@@ -97,7 +98,8 @@ else {
     const journal=new Journal(join(stateDir,"journal.sqlite"));
     const child=journal.child(bId);assert.equal(child?.state,"completed");
     const bBefore=journal.get(bId);assert.equal(bBefore.state,"resuming");const bSession=bBefore.session_file;assert.ok(bSession);
-     assert.equal(child.role,null); assert.equal(bBefore.role,null);
+    assert.equal(child.role,"oracle"); assert.equal(bBefore.role,"alfred");
+    assert.equal(journal.delivery(bId)?.result,"RESULT_C_SENTINEL");
     journal.close();
     const second=launch("resume");
     const resultPath=join(signals,"result.json");
@@ -108,7 +110,7 @@ else {
     const restored=JSON.parse(readFileSync(join(signals,"restored.json"),"utf8"));
     assert.equal(resumeSignal,null);assert.equal(resumeCode,0);
     assert.equal(evidence.row.state,"completed");assert.equal(evidence.row.session_file,bSession);
-     assert.equal(evidence.row.role,null);
+    assert.equal(evidence.row.role,"alfred");
     assert.equal(evidence.counts.childC,1,"completed C was not rerun");assert.equal(evidence.counts.parentConsumesC,1,"reopened B consumed C result");
     assert.equal(evidence.row.result,"B_USED_C_RESULT");
     assert.deepEqual(restored,{sessionFile:bSession,hasWorkerEvent:true,hasCResult:true});
@@ -128,7 +130,7 @@ else {
     const [inspectCode]=await waitForExit(inspect);assert.equal(inspectCode,0);
     const uncertain=JSON.parse(readFileSync(uncertainPath,"utf8"));
     assert.equal(uncertain.state,"needs_review");
-    console.log(JSON.stringify({pass:true,crash:"SIGKILL after C completion/durable delivery, before B resume",rootId:bId,
+    console.log(JSON.stringify({pass:true,crash:"SIGKILL after Oracle completion/durable delivery, before Alfred resume",rootId:bId,
       sameBSession:bSession,cState:child.state,cRunCount:evidence.counts.childC,bConsumedCount:evidence.counts.parentConsumesC,
       bRestoredOriginalWorkerEvent:restored.hasWorkerEvent,bRestoredCResult:restored.hasCResult,
       finalState:evidence.row.state,finalResult:evidence.row.result,activeRunAfterSigkill:uncertain.state,multiprocessOwnerConflict:true},null,2));

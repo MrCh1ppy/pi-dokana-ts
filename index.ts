@@ -32,7 +32,7 @@ export default function (pi: ExtensionAPI) {
 
   pi.registerTool({
     ...delegateTool,
-    description: `Assign a background task and return its run ID immediately. Allowed roles: ${jester.allowlist.join(", ")}.`,
+    description: `Assign a background task and return its run ID immediately. Allowed roles: ${jester.allowedTargets.join(", ")}.`,
     execute(callId, input, _signal, _update, ctx: ExtensionContext) {
       const id = host.submit(ctx, callId, input);
       return { content: [{ type: "text", text: `Task accepted: ${id}` }], details: { id }, terminate: true };
