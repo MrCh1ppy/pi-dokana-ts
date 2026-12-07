@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -23,6 +23,8 @@ const titleFor = (role) => role === "alfred" ? "Root title" : `${role} title`;
 const childResults = ["oracle evidence", "explorer evidence", "low worker implemented"];
 const rootResult = `Alfred loopback result: ${childResults.join("; ")}`;
 const runIds = {};
+const releaseExplorer = Promise.withResolvers();
+let liveTree, completedRoot;
 const stages = [], serverErrors = [];
 const textOf = ({ content } = {}) => typeof content === "string" ? content : (content ?? []).map(({ text }) => text).join("");
 const jesterTools = ["delegate", "task_status"];
@@ -107,17 +109,34 @@ function assignChild(index) {
   return call("reused_child_call", "delegate", { task: `child ${role}`, title: ` ${titleFor(role)} `, role });
 }
 
-function responseFor({ messages, tools, model: modelId }) {
-  assert.equal(modelId, model);
+async function responseFor({ messages, tools, model: modelId }) {
   const user = messages.findLast(({ role }) => role === "user");
   const firstUser = messages.find(({ role }) => role === "user");
   const text = textOf(user);
   const foreground = !text.startsWith("{");
   const initial = foreground ? undefined : JSON.parse(textOf(firstUser));
   const workerRole = initial?.task === "root input" ? "alfred" : initial?.task.split(" ").at(-1);
+  assert.equal(modelId, workerRole === "alfred" ? "alfred-test" : model);
   assert.deepEqual((tools ?? []).map((tool) => tool.function.name).sort(), foreground ? jesterTools : toolsByRole[workerRole]);
   assert.match(textOf(messages.find(({ role }) => role === "system")), new RegExp(`You are ${foreground ? "Jester" : display[workerRole]}`));
   const results = messages.slice(messages.lastIndexOf(user)).filter(({ role }) => role === "tool");
+  if (text === "complete a separate root") return call("prior_call", "delegate", { role: "alfred", task: "prior alfred", title: "Prior root" });
+  if (initial?.task === "prior alfred") return { content: "prior root done" };
+  if (text.endsWith(" completed:\nprior root done")) return { content: "prior result integrated" };
+  if (text === "inspect active tasks") {
+    const child = liveTree.at(-1);
+    const steps = [[{}, [liveTree[0]]], [{ includeCompleted: true }, [completedRoot, liveTree[0]]], [{ runId: runIds.alfred, tree: true }, liveTree],
+      [{ runId: runIds.alfred, tree: true, taskId: child.taskId }, [child]], [{ taskId: child.taskId }, []]];
+    if (results.length) {
+      const rows = JSON.parse(textOf(results.at(-1)));
+      for (const row of rows) {
+        assert.equal(row.waitingFor, row.runId === runIds.alfred ? child.runId : null);
+        if (row.status === "running") assert.ok(row.activeAttempt > 0);
+      }
+      assert.deepEqual(rows.map(({ runId, taskId, role, status }) => ({ runId, taskId, role, status })), steps[results.length - 1][1]);
+    }
+    return results.length === steps.length ? { content: "live status verified" } : call(`live_${results.length}`, "task_status", steps[results.length][0]);
+  }
   if (text === "answer directly") { stages.push("direct"); return { content: "loopback direct answer" }; }
   if (text === "please delegate this to Alfred") {
     const schema = tools.find(({ function: { name } }) => name === "delegate").function.parameters;
@@ -131,7 +150,7 @@ function responseFor({ messages, tools, model: modelId }) {
   if (text.startsWith("check session status")) {
     const runId = text.split(" ").at(-1);
     const completed = runId === "empty" ? [] : [[runId, "completed"]];
-    const steps = [[{}, []], [{ includeCompleted: true }, completed]];
+    const steps = [[{}, []], [{ includeCompleted: true }, completed.length ? [[completedRoot.runId, "completed"], ...completed] : []]];
     if (completed.length) steps.push([{ runId }, completed], [{ runId, taskId: "not-a-task" }, []]);
     const step = results.length;
     if (step) assert.deepEqual(JSON.parse(textOf(results.at(-1))).map(({ runId, status }) => [runId, status]), steps[step - 1][1]);
@@ -153,6 +172,12 @@ function responseFor({ messages, tools, model: modelId }) {
   assert.equal(initial.jobId, runIds[workerRole]);
   assert.equal(initial.parentId, workerRole === "alfred" ? null : runIds.alfred);
   if (workerRole !== "alfred") {
+    if (workerRole === "explorer" && !results.length) {
+      await releaseExplorer.promise;
+      for (const runId of [initial.jobId, initial.parentId, runIds.oracle, completedRoot.runId]) {
+        calls.explorer.push(deny("task_status", { runId, tree: true }, /Unknown or unauthorized runId/));
+      }
+    }
     assert.equal(initial.task, `child ${workerRole}`);
     assert.equal(readFileSync(written, "utf8"), workerRole === "low-worker" && results.length ? `${childResults[2]}\n` : "after edit\n");
     return tryCalls(workerRole, results) ?? { content: childResults[childRoles.indexOf(workerRole)] };
@@ -166,6 +191,13 @@ function responseFor({ messages, tools, model: modelId }) {
   })));
   if (!results.length) return call(`alfred_tree_${seen.length}`, "task_status", { tree: true });
   checkTree(textOf(results[0]), seen);
+  if (seen.length === 1) {
+    const [{ taskId, runId }] = JSON.parse(textOf(results[0]));
+    const filters = [[{}, []], [{ includeCompleted: true }, [runId]], [{ taskId }, [runId]], [{ runId, taskId: "unknown" }, []]];
+    const step = results.length - 1;
+    if (step) assert.deepEqual(JSON.parse(textOf(results.at(-1))).map(row => row.runId), filters[step - 1][1]);
+    if (step < filters.length) return call(`worker_filter_${step}`, "task_status", filters[step][0]);
+  }
   stages.push(`alfred consumes ${seen.at(-1)}`);
   return seen.length === childRoles.length ? { content: rootResult } : assignChild(seen.length);
 }
@@ -176,15 +208,18 @@ function checkJournal() {
   const db = new DatabaseSync(join(state, scope, "journal.sqlite"), { readOnly: true });
   try {
     const runs = db.prepare("SELECT runs.*, tasks.title FROM runs JOIN tasks ON tasks.id=runs.task_id ORDER BY runs.rowid").all();
+    const prior = runs.shift();
+    assert.deepEqual([prior.id, prior.role, prior.parent_id, prior.state, prior.title], [completedRoot.runId, "alfred", null, "completed", "Prior root"]);
     assert.deepEqual(runs.map(({ id, role, parent_id, state, title }) => [id, role, parent_id, state, title]),
       ["alfred", ...childRoles].map((role) => [runIds[role], role, role === "alfred" ? null : runIds.alfred, "completed", titleFor(role)]));
     const delivered = db.prepare("SELECT event FROM deliveries ORDER BY rowid").all().map(({ event }) => JSON.parse(event));
     assert.deepEqual(delivered.map(({ jobId, result }) => [jobId, result]), childRoles.map((role, i) => [runIds[role], childResults[i]]));
     const attempts = db.prepare("SELECT run_id, payload FROM events WHERE kind='attempt_started' ORDER BY seq").all();
     assert.deepEqual(attempts.map(({ run_id, payload }) => [run_id, JSON.parse(payload).childId]),
-      [[runIds.alfred, null], ...childRoles.flatMap((role) => [[runIds[role], null], [runIds.alfred, runIds[role]]])]);
+      [[prior.id, null], [runIds.alfred, null], ...childRoles.flatMap((role) => [[runIds[role], null], [runIds.alfred, runIds[role]]])]);
     for (const { role, session_file } of runs) {
       const entries = readFileSync(session_file, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+      assert.equal(entries.find(e => e.type === "thinking_level_change")?.thinkingLevel, role === "alfred" ? "high" : "off");
       const denied = entries.map(({ message }) => message).filter((m) => m?.role === "toolResult" && m.isError);
       assert.deepEqual(denied.map(({ toolName }) => toolName), calls[role].filter((step) => step[3]).map(([name]) => name));
       const injected = entries.filter(({ type }) => type === "custom_message");
@@ -200,7 +235,7 @@ const server = createServer(async (req, res) => {
     const parts = [];
     for await (const chunk of req) parts.push(chunk);
     let delta;
-    try { delta = responseFor(JSON.parse(Buffer.concat(parts).toString())); }
+    try { delta = await responseFor(JSON.parse(Buffer.concat(parts).toString())); }
     catch (error) { serverErrors.push(error.message); delta = { content: "loopback protocol assertion failed" }; }
     const tool = !!delta.tool_calls;
     res.writeHead(200, { "content-type": "text/event-stream" });
@@ -221,12 +256,14 @@ async function rpc(name, args, action, expectedScopes = 1) {
   writeFileSync(join(cwd, "fixtures", "fixture.txt"), "dokana scratch fixture\n");
   if (args.length) writeFileSync(join(agent, "models.json"), JSON.stringify({ providers: { [provider]: {
     baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: "openai-completions", apiKey: "local-test-placeholder",
-    models: ["k3-256k", model].map((id) => ({ id, name: id, contextWindow: 262144, maxTokens: 512 })),
+    models: ["k3-256k", model, "alfred-test"].map((id) => ({ id, name: id, reasoning: true, contextWindow: 262144, maxTokens: 512 })),
   } } }));
+  if (args.length) writeFileSync(join(cwd, ".pi-dokana.toml"),
+    `[agents.jester]\nmodel="${provider}/${model}"\nthinking="medium"\n[agents.alfred]\nmodel="${provider}/alfred-test"\nthinking="high"`);
   const child = spawn(pi, ["--mode", "rpc", "--no-extensions", "--no-skills", "--no-prompt-templates",
     "-e", entry, "-e", probe, ...args], {
     cwd, env: { PATH: process.env.PATH, HOME: cwd, TMPDIR: cwd, PI_CODING_AGENT_DIR: agent,
-      PI_DOKANA_STATE_DIR: state, PI_OFFLINE: "1", JITI_FS_CACHE: "0" },
+      PI_DOKANA_CONFIG: "", PI_DOKANA_STATE_DIR: state, PI_OFFLINE: "1", JITI_FS_CACHE: "0" },
     stdio: ["pipe", "pipe", "pipe"],
   });
   const exit = once(child, "close");
@@ -269,8 +306,9 @@ async function rpc(name, args, action, expectedScopes = 1) {
 }
 
 try {
-  // Install nothing alongside the extension: prove the bundled Pi can supply the SDK itself.
-  for (const file of ["index.ts", "runtime/roles.mjs", "runtime/host.mjs", "runtime/host-node.mjs", "worker-spike/runtime/pool.mjs", "worker-spike/src/journal.mjs"]) {
+  // Only the TOML parser is local; Pi supplies the SDK.
+  cpSync(join(repo, "node_modules/smol-toml"), join(extension, "node_modules/smol-toml"), { recursive: true });
+  for (const file of ["index.ts", "runtime/config.mjs", "runtime/roles.mjs", "runtime/host.mjs", "runtime/host-node.mjs", "runtime/pool.mjs", "runtime/journal.mjs"]) {
     const target = join(extension, file);
     mkdirSync(dirname(target), { recursive: true });
     copyFileSync(join(repo, file), target);
@@ -295,22 +333,43 @@ try {
     const { commands } = await rpc.response("commands", "get_commands");
     assert.ok(!commands.some(({ name }) => name === "alfred"), "/alfred must not be registered");
   });
-  await rpc("loopback", ["--model", `${provider}/${model}`], async (rpc) => {
-    const { model: selected, sessionFile } = await rpc.response("state", "get_state");
+  await rpc("loopback", ["--model", `${provider}/k3-256k`, "--thinking", "off"], async (rpc) => {
+    const { model: selected, sessionFile, thinkingLevel } = await rpc.response("state", "get_state");
+    assert.equal(thinkingLevel, "medium");
     assert.equal(`${selected.provider}/${selected.id}`, `${provider}/${model}`);
     assert.equal(selected.baseUrl, `http://127.0.0.1:${server.address().port}/v1`);
     await checkTools(rpc);
+    await rpc.response("prior", "prompt", { message: "complete a separate root" });
+    const priorReceipt = await rpc.wait(e => e.type === "tool_execution_end" && e.toolName === "delegate", "prior root receipt");
+    const priorId = priorReceipt.result.details.id;
+    await rpc.wait((e, i, events) => e.type === "agent_settled" && events.slice(0, i).some(x =>
+      x.type === "message_end" && textOf(x.message) === "prior result integrated"), "prior root integrated");
     await rpc.response("delegate", "prompt", { message: "please delegate this to Alfred" });
-    const intent = await rpc.wait((event) => event.entry?.customType === "pi-dokana:request", "persisted request");
+    const intent = await rpc.wait((event) => event.entry?.customType === "pi-dokana:request" && event.entry.data.task === "root input", "persisted request");
     assert.equal(intent.entry.data.task, "root input");
     assert.equal(intent.entry.data.title, titleFor("alfred"));
     assert.equal(intent.entry.data.role, "alfred");
-    const receipt = await rpc.wait((event) => event.type === "tool_execution_end" && event.toolName === "delegate", "delegate receipt");
+    const receipt = await rpc.wait((event) => event.type === "tool_execution_end" && event.toolName === "delegate" && event !== priorReceipt, "delegate receipt");
     assert.equal(receipt.isError, false);
     assert.equal(receipt.result.terminate, true);
+    await rpc.wait(() => runIds.explorer, "Explorer started");
+    const state = join(loopbackCwd, "state");
+    const db = new DatabaseSync(join(state, readdirSync(state)[0], "journal.sqlite"), { readOnly: true });
+    try {
+      const version = () => db.prepare("PRAGMA data_version").get().data_version;
+      const before = version();
+      liveTree = db.prepare("SELECT id AS runId,task_id AS taskId,role,state AS status FROM runs ORDER BY rowid").all().map(row => ({ ...row }));
+      completedRoot = liveTree.shift();
+      assert.deepEqual([completedRoot.runId, completedRoot.role, completedRoot.status], [priorId, "alfred", "completed"]);
+      assert.deepEqual(liveTree.map(row => [row.role, row.status]), [["alfred", "waiting_child"], ["oracle", "completed"], ["explorer", "running"]]);
+      await rpc.response("inspect", "prompt", { message: "inspect active tasks" });
+      await rpc.wait(event => event.type === "message_end" && textOf(event.message) === "live status verified", "live status");
+      await rpc.wait((e, i, events) => e.type === "agent_settled" && events.slice(0, i).some(x => x.type === "message_end" && textOf(x.message) === "live status verified"), "inspection settled");
+      assert.equal(version(), before, "status must not write to the journal");
+    } finally { db.close(); releaseExplorer.resolve(); }
     const result = await rpc.wait((event, index, events) => {
-      if (event.type !== "message_end" || event.message?.customType !== "pi-dokana:result") return false;
-      assert.ok(events.slice(0, index).some(({ type }) => type === "agent_settled"), "delivery must wait for the delegate turn to settle");
+      if (event.type !== "message_end" || event.message?.customType !== "pi-dokana:result" || event.message.details.id !== runIds.alfred) return false;
+      assert.ok(events.slice(events.indexOf(receipt) + 1, index).some(({ type }) => type === "agent_settled"), "delivery must wait for the delegate turn to settle");
       return true;
     }, "pool result");
     assert.deepEqual(serverErrors, []);
@@ -323,10 +382,10 @@ try {
       JSON.stringify(event.message.content).includes(`foreground incorporated: ${rootResult}`), "foreground integration turn");
     const settledCount = (count) => rpc.wait((event, index, events) => event.type === "agent_settled" &&
       events.slice(0, index + 1).filter(({ type }) => type === "agent_settled").length === count, `settled turn ${count}`);
-    await settledCount(2);
+    await settledCount(5);
     await rpc.response("direct", "prompt", { message: "answer directly" });
     await rpc.wait((event) => event.type === "message_end" && JSON.stringify(event.message).includes("loopback direct answer"), "direct answer");
-    await settledCount(3);
+    await settledCount(6);
     const checkStatus = async (expected) => {
       const message = `check session status ${expected}`;
       await rpc.response(`status-${expected}`, "prompt", { message });
@@ -335,11 +394,11 @@ try {
     assert.equal((await rpc.response("new", "new_session")).cancelled, false);
     await checkTools(rpc, "new-session");
     await checkStatus("empty");
-    await settledCount(4);
+    await settledCount(7);
     assert.equal((await rpc.response("resume", "switch_session", { sessionPath: sessionFile })).cancelled, false);
     await checkTools(rpc, "resumed-session");
     await checkStatus(result.message.details.id);
-    await settledCount(5);
+    await settledCount(8);
     assert.deepEqual(serverErrors, []);
   }, 2);
   checkJournal();
@@ -347,9 +406,11 @@ try {
     ...childRoles.flatMap((role) => [`alfred assigns ${role}`, ...calls[role].map((step) => toolStage(role, step)), `alfred consumes ${role}`]),
     "Jester three-level tree and integration", "direct"]);
   console.log(`Pi Node CLI (${provider}/${model}, loopback only): ${stages.join(" → ")}`);
+  console.log("Same-branch active/completed root filtering and Explorer cross-root task_status denial passed");
   if (!hasRg) console.log("Alfred grep: offline dependency error verified (rg not on PATH)");
   if (!hasFd) console.log("Alfred find: offline dependency error verified (fd/fdfind not on PATH)");
 } finally {
+  releaseExplorer.resolve();
   server.close();
   rmSync(scratch, { recursive: true, force: true });
 }

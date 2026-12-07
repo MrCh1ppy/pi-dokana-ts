@@ -11,7 +11,7 @@ Ask Jester in ordinary conversation to hand off work, using a saved session and 
 
 In either scope, the default list omits `completed`, `failed`, and `cancelled` runs but keeps `needs_review`. Use `{"includeCompleted":true}` to include all history in the same scope. An explicit `runId` or `taskId`, or `"tree":true`, also includes terminal runs without that flag. `runId` selects an authorized run, `tree` includes descendants, and `taskId` filters the result after selection. Unknown and unauthorized `runId` values are rejected; an authorized selection with no matching `taskId` returns `[]`.
 
-Each row contains only `taskId`, `runId`, `parentId`, `role`, `title`, `status`, `activeAttempt`, `createdAt`, `waitingFor`, and `recentEvents`. `activeAttempt` is set only while the run is `running`; `createdAt` is the task's stored creation time. `recentEvents` contains up to ten entries in sequence order, each with only `kind` and `at` (an ISO 8601 UTC timestamp, or `null` for older events without a timestamp). Older runs can have a `null` role or title. Existing journals are upgraded without backfilling those values. The listing does not affect result delivery.
+Each row contains only `taskId`, `runId`, `parentId`, `role`, `title`, `status`, `activeAttempt`, `createdAt`, `waitingFor`, and `recentEvents`. `activeAttempt` is set only while the run is `running`; `createdAt` is the task's stored creation time. `recentEvents` contains up to ten entries in sequence order, each with only `kind` and `at` (an ISO 8601 UTC timestamp, or `null` for older events without a timestamp). Older named-role runs can have a `null` title. Journals and saved requests without a worker role are unsupported. The listing does not affect result delivery.
 
 ## Try it interactively
 
@@ -20,12 +20,13 @@ Use the **Node.js build of Pi 1.8.0** and Node **22.19.0 or newer**. The journal
 From this checkout, in a terminal:
 
 ```sh
-pi -e ./index.ts --model kimi-coding/k3-256k --name dokana-demo
+npm ci
+pi -e ./index.ts --model kimi-coding/kimi-for-coding --name dokana-demo
 ```
 
-`-e` loads the extension for this invocation without installing it. The bundled Node CLI supplies the extension's SDK dependencies; `npm ci` is **not required for this use**. The extension reapplies Jester's two-tool list at session start, after branch navigation, and before each model turn, so Pi does not leave historical coding tools active. Foreground tool flags do not change worker tool lists or sandbox any role. Use a trusted working directory and Pi configuration.
+`npm ci` installs the lockfile dependencies, including the `smol-toml` parser. `-e` loads the extension for this invocation. The extension reapplies Jester's two-tool list at session start, after branch navigation, and before each model turn, so Pi does not leave historical coding tools active. Foreground tool flags do not change worker tool lists or sandbox any role. Use a trusted working directory and Pi configuration.
 
-For a real `kimi-coding/k3-256k` request, configure Pi's `Kimi For Coding` provider with an authorized `KIMI_API_KEY` or use Pi's `/login` with an eligible Kimi Code subscription. The selected model must be available to that credential and account; a catalog entry or successful selection does not establish entitlement. Workers use the same foreground provider registry for streaming, so real requests use its configured credentials and can incur charges. The offline regression does not verify account access.
+For a real `kimi-coding/kimi-for-coding` request, configure Pi's `Kimi For Coding` provider with an authorized `KIMI_API_KEY` or use Pi's `/login` with an eligible Kimi Code subscription. The selected model must be available to that credential and account; a catalog entry or successful selection does not establish entitlement. Workers use the same foreground provider registry for streaming, so real requests use its configured credentials and can incur charges. The offline regression does not verify account access.
 
 Try these prompts in order:
 
@@ -41,7 +42,7 @@ Give Jester enough context to hand Alfred a self-contained task, including the a
 - Reopen **the same saved foreground session** with the extension loaded and the same state directory. For example, replace `/path/to/session.jsonl` with the path from `/session`:
 
   ```sh
-  pi -e ./index.ts --model kimi-coding/k3-256k --session '/path/to/session.jsonl'
+   pi -e ./index.ts --model kimi-coding/kimi-for-coding --session '/path/to/session.jsonl'
   ```
 
 - Alternatively, pass `--resume` instead of `--session` and pick the saved session, or use `/resume` inside Pi with the extension already loaded. `--continue` selects the latest session for the current directory, so use it only if that is the session you want. If you left the submitting branch, return to it with `/tree`. Do not start a new session, fork, or use `--no-session` if you intend to recover pending work.
@@ -72,17 +73,33 @@ All roles get `task_status`. In the table, **read tools** are `read`, `grep`, `f
 | `medium-worker` | Coding tools | None |
 | `frontend-worker` | Coding tools | None |
 | `deep-worker` | Coding tools | None; registered but not dispatchable |
-| Legacy worker (`null`) | `delegate` | Legacy worker only, by omitting `role` |
 
-`deep-worker` is registered but deliberately excluded from every allowlist: the upstream role expects an approval gate, which this Pi extension does not implement. Alfred cannot target itself or Jester. Existing pre-role runs and their descendants keep their legacy permissions on replay; new named roles cannot delegate to them.
+`deep-worker` is registered but deliberately excluded from every allowlist: the upstream role expects an approval gate, which this Pi extension does not implement. Alfred cannot target itself or Jester.
 
 Workers run in the same Node process with separate Pi sessions. `runtime/host-node.mjs` applies the policy in `runtime/roles.mjs` for the role recorded in the journal, including on resume. Pi's `grep` and `find` require `rg` and `fd`/`fdfind`, respectively; install them on `PATH` for offline use.
 
-Workers do not load foreground history, extensions, skills, or project context and do not open their own credential store. Each worker uses Pi's current foreground model and provider registry when its session opens, including a model selected via `--model`; there is no per-role model routing. `delegate` requires a saved foreground session and a provider model with a registry stream, not an `unknown` or virtual model. Tool and context isolation is not an OS, filesystem, or network sandbox: `bash` (including Explorer's) runs with your Pi process's access; its read-only rule is a prompt constraint, not shell enforcement. Pass necessary context in the task without putting secrets in it.
+Workers do not load foreground history, extensions, skills, or project context and do not open their own credential store. Each worker uses Pi's foreground provider registry. `delegate` requires a saved foreground session and a provider model with a registry stream, not an `unknown` or virtual model. Tool and context isolation is not an OS, filesystem, or network sandbox: `bash` (including Explorer's) runs with your Pi process's access; its read-only rule is a prompt constraint, not shell enforcement. Pass necessary context in the task without putting secrets in it.
+
+### Per-role model configuration
+
+Set global defaults in `~/.pi/agent/pi-dokana.toml`. `PI_DOKANA_CONFIG` selects another global file (an empty value disables that file). `<cwd>/.pi-dokana.toml` overrides individual fields for the same role. For example, a project can change only Alfred's `thinking` and inherit his global `model`.
+
+```toml
+[agents.jester]
+model = "kimi-coding/kimi-for-coding"
+
+[agents.alfred]
+model = "kimi-coding/kimi-for-coding"
+thinking = "high"
+```
+
+Missing or empty files are valid. At session start, an absent Jester table preserves both foreground settings. A configured role inherits the current foreground model when `model` is omitted and defaults to `off` when `thinking` is omitted. Workers apply these rules each time they open or resume. Pi may limit thinking to levels supported by the selected model.
+
+Only `agents`, the role IDs in the matrix above, and the two fields shown here are accepted. `model` requires a `provider/modelId` string. `thinking` accepts `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`. Invalid TOML, unknown keys, and invalid values report the offending file. When a role opens, a missing registry model reports its source file and role and fails selection.
 
 ## Recovery and limits
 
-- Each foreground session has a serial pool with one active worker turn. Alfred (or a legacy worker) can have only one outstanding child. The journal records the child result before the pool reopens the parent's original transcript and injects it. Alfred can then delegate the next child or finish and return its combined result to Jester. There is no background service, parallel sibling scheduling, automatic worker retry, or task management UI (including cancellation).
+- Each foreground session has a serial pool with one active worker turn. Alfred can have only one outstanding child. The journal records the child result before the pool reopens the parent's original transcript and injects it. Alfred can then delegate the next child or finish and return its combined result to Jester. There is no background service, parallel sibling scheduling, automatic worker retry, or task management UI (including cancellation).
 - On restart, the pool picks up queued work and durable child deliveries. A run left `running` is marked **`needs_review`** because its outcome is uncertain; it is not automatically replayed. For a root task the foreground can receive that status instead of an answer. A parent receives a terminal child status, including failure or `needs_review`, rather than waiting for a successful answer. Review the worker transcript and journal after exiting Pi before deciding whether to submit a fresh task.
 - A `pi-dokana:result` already in the foreground transcript is not posted again. If its automatic follow-up has neither a normal text reply nor a matching successful delegation receipt before the next prompt on that branch, Pi shows a **`needs_review`** warning on resume or when returning to that branch. This is separate from a worker's `needs_review` state: the result is available, but the foreground request may already have been sent or charged. The extension does not retry it. To integrate manually, ask the current model: `Integrate the saved result for task <id> into your answer without running the task again.` If the result is the final entry in `/tree`, selecting it moves its text into the editor; include that text with your instruction (or copy it from `/tree` if the editor already contains text). This manual prompt is a new request and may incur a charge.
 - The pool's owner check uses only a PID for liveness. After a crash, the OS can reuse that PID for an unrelated process; `Pool already owned` does not prove another Pi owns the pool. Confirm whether the actual Pi process is still using that scope and, if so, quit it normally. If an unrelated live PID is blocking recovery, leave it alone and retry when the PID is no longer in use. Do not kill a process based on the PID alone, clear the owner row, or remove SQLite sidecars. Keep the original scope intact for recovery; if you only need to start unrelated work now, start a new foreground session with its own scope.
@@ -101,9 +118,8 @@ PI_CLI="$(command -v pi)" npm run test:all
 
 | Command | Coverage |
 | --- | --- |
-| `npm test` | `runtime/host-test.mjs` checks the exact role matrix and title validation, plus Jester delegation through the real SDK, branch-scoped status and delivery, request replay and deduplication, and the warning for an interrupted follow-up. `worker-spike/src/journal-test.mjs` checks the exact status fields, history filtering, timestamps, legacy migration, and SQLite recovery (including a killed writer and `needs_review`); `worker-spike/runtime/pool-test.mjs` checks the persistent pool and the one-outstanding-child rule. |
-| `npm run test:spikes` | `integration/check.mjs`, `worker-spike/src/verify.mjs`, and `root-spike/smoke.mjs` exercise the original in-memory delegation spike via the local npm Pi 1.7.0 SDK. The runner enters `root-spike/` for its smoke test. |
-| `npm run test:cli -- "$(command -v pi)"` | Runs the standalone extension in the external Node CLI against a loopback `kimi-coding` endpoint. Checks Jester's tool list across session switches and runs Jester → Alfred → Oracle, Explorer, and Low Worker serially, including actual tool calls, permission denials, scratch-file changes, persisted roles and result injection, and `task_status` across the three levels before Jester integrates the result. A second check covers read-only status and foreground/worker authorization in a legacy recursive tree. |
-| `npm run test:sigkill` | `worker-spike/runtime/sigkill-recovery-test.mjs` kills the SDK host after Oracle's result is durable but before Alfred resumes. Restart must reopen the same Alfred transcript with its role's tools and consume the result without rerunning Oracle. |
+| `npm test` | `runtime/host-test.mjs` checks the exact role matrix and title validation, plus Jester delegation through the real SDK, branch-scoped status and delivery, request replay and deduplication, and the warning for an interrupted follow-up. `runtime/journal-test.mjs` checks the exact status fields, history filtering, timestamps, rejection of pre-role journals, and SQLite recovery (including a killed writer and `needs_review`); `runtime/pool-test.mjs` checks the persistent pool and the one-outstanding-child rule. |
+| `npm run test:cli -- "$(command -v pi)"` | Runs the standalone extension in the external Node CLI against a loopback `kimi-coding` endpoint. Checks Jester's tool list across session switches and runs Jester → Alfred → Oracle, Explorer, and Low Worker serially, including actual tool calls, permission denials, scratch-file changes, persisted roles and result injection, and `task_status` across the three levels before Jester integrates the result. The same run checks live status, read-only snapshots, and worker authorization. |
+| `npm run test:sigkill` | `runtime/sigkill-recovery-test.mjs` kills the SDK host after Oracle's result is durable but before Alfred resumes. Restart must reopen the same Alfred transcript with its role's tools and consume the result without rerunning Oracle. |
 
-Regression commands use scratch state and do not read your Pi credentials or contact a real model provider. For successful offline `grep` and `find` checks, put `rg` and `fd`/`fdfind` on `PATH`. If a helper is missing, the test still calls the corresponding tool and verifies Pi's missing-dependency error without downloading anything. The loopback CLI check is not a manual TUI or real-provider test. The separate `model-probe/check.mjs` inspects the user's local Pi configuration and is deliberately excluded. For the old in-memory implementation, see [worker verification](worker-spike/README.md) and [foreground smoke](root-spike/README.md).
+Regression commands use scratch state and do not read your Pi credentials or contact a real model provider. For successful offline `grep` and `find` checks, put `rg` and `fd`/`fdfind` on `PATH`. If a helper is missing, the test still calls the corresponding tool and verifies Pi's missing-dependency error without downloading anything. The loopback CLI check is not a manual TUI or real-provider test.

@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
-import { Journal } from "../src/journal.mjs";
+import { Journal } from "./journal.mjs";
+import { scopedStatus } from "./roles.mjs";
 
 /** Persistent serial worker pool. openNode returns {session, restored}; session has sendCustomMessage, waitForIdle, dispose. */
 export function createPool({ stateDir, cwd, openNode, onChange = () => {}, ...workerOptions }) {
@@ -25,17 +26,7 @@ export function createPool({ stateDir, cwd, openNode, onChange = () => {}, ...wo
       try {
         node=await openNode({ ...workerOptions, cwd, id:row.id, task:row.task, role:row.role,
           sessionFile:row.session_file, onEvent:(kind,data)=>{
-            if(kind==="task_status") {
-              if(!data || typeof data!=="object" || Array.isArray(data) || Object.keys(data).some(k=>!["taskId","runId","tree","includeCompleted"].includes(k)) ||
-                (data.taskId!==undefined&&typeof data.taskId!=="string") || (data.runId!==undefined&&typeof data.runId!=="string") ||
-                (data.tree!==undefined&&typeof data.tree!=="boolean") || (data.includeCompleted!==undefined&&typeof data.includeCompleted!=="boolean")) throw new TypeError("Invalid task_status input");
-              const {runId,taskId,tree,includeCompleted}=data;
-              if(runId===undefined) return journal.status({scopeRunId:row.id,taskId,tree,includeCompleted});
-              // Check run authorization before the taskId filter, which may match nothing.
-              const rows=journal.status({scopeRunId:row.id,runId,tree,includeCompleted});
-              if(!rows.length) throw new Error("Unknown or unauthorized runId");
-              return taskId===undefined?rows:rows.filter(r=>r.taskId===taskId);
-            }
+            if(kind==="task_status") return scopedStatus(journal, {scopeRunId:row.id}, data);
             if(kind!=="delegate") return;
             const {id,created}=journal.delegate(row.id,data?.key,data?.task,attempt.attemptId,data?.role,data?.title);
             if(created) notify(id);

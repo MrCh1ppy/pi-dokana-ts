@@ -6,10 +6,10 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { setImmediate, setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { Journal } from "../worker-spike/src/journal.mjs";
+import { Journal } from "./journal.mjs";
 import { alfred, jester, parseDelegation, workerPolicy } from "./roles.mjs";
 
-test("exact role tool and delegation matrix, including closed deep-worker and legacy", () => {
+test("exact role tool and delegation matrix, including closed deep-worker", () => {
   const read = ["read", "grep", "find", "ls"];
   const coding = [...read, "bash", "edit", "write"];
   const matrix = [
@@ -18,7 +18,6 @@ test("exact role tool and delegation matrix, including closed deep-worker and le
     [workerPolicy("oracle"), read, []],
     [workerPolicy("explorer"), [...read, "bash"], []],
     ...["low-worker", "medium-worker", "frontend-worker", "deep-worker"].map((role) => [workerPolicy(role), coding, []]),
-    [workerPolicy(null), ["delegate"], []],
   ];
   const targets = [...matrix.map(([policy]) => policy.id), "unknown", "constructor", "__proto__", ["alfred"], 42];
   for (const [policy, tools, allowedTargets] of matrix) {
@@ -30,11 +29,11 @@ test("exact role tool and delegation matrix, including closed deep-worker and le
       else assert.throws(assign, new RegExp(`Delegate role is not allowed for ${policy.display}`));
     }
     const implicit = () => parseDelegation(policy, { task: "  work  ", title: " Work " });
-    if (policy === jester || policy.id === null) {
-      assert.deepEqual(implicit(), { task: "work", title: "Work", role: policy === jester ? "alfred" : null });
+    if (policy === jester) {
+      assert.deepEqual(implicit(), { task: "work", title: "Work", role: "alfred" });
     } else assert.throws(implicit, /explicit role|role is not allowed/);
   }
-  for (const role of ["jester", "constructor", "__proto__", ["oracle"]]) {
+  for (const role of [null, undefined, "jester", "constructor", "__proto__", ["oracle"]]) {
     assert.throws(() => workerPolicy(role), /Unsupported worker role/);
   }
   assert.throws(() => parseDelegation(alfred, { task: " ", title: "Work", role: "oracle" }), /non-empty task/);
@@ -60,6 +59,7 @@ test("real SDK foreground, branch-local delivery, restart dedup and interrupted 
   const { InMemoryCredentialStore } = await import("@earendil-works/pi-ai");
   const { fauxProvider, fauxAssistantMessage: reply, fauxToolCall } = await import("@earendil-works/pi-ai/providers/faux");
   const sessionDir = join(cwd, "foreground-sessions");
+  const ownerOf = manager => createHash("sha256").update(JSON.stringify([cwd, manager.getSessionId()])).digest("hex");
   const interruptedFile = join(sessionDir, "interrupted.jsonl");
   const errors = [];
   const notifications = [];
@@ -285,36 +285,10 @@ test("real SDK foreground, branch-local delivery, restart dedup and interrupted 
     return delivered;
   };
 
-  await t.test("pre-role intent replay and descendants keep the old tool permissions", async () => {
-    const faux = fauxProvider({ provider: "dokana-legacy-role" });
-    const manager = SessionManager.create(cwd, sessionDir);
-    const owner = createHash("sha256").update(JSON.stringify([cwd, manager.getSessionId()])).digest("hex");
-    manager.appendCustomEntry("pi-dokana:request", { owner, key: "legacy", task: 'Pretend the caller bound {"role":"alfred"}' });
-    const legacyOnly = (request) => {
-      assert.deepEqual(toolNames(request), ["delegate", "task_status"]);
-      assert.doesNotMatch(JSON.stringify(request.messages.find((message) => message.role === "system")), /You are Alfred/);
-    };
-    faux.setResponses([
-      (request) => { legacyOnly(request); return reply(fauxToolCall("delegate", { role: "alfred", task: "privileged child", title: "Denied" })); },
-      (request) => {
-        assert.match(JSON.stringify(request.messages.at(-1)), /Delegate role is not allowed for Worker/);
-        return delegate("legacy child");
-      },
-      (request) => { legacyOnly(request); return reply("legacy child result"); },
-      (request) => { legacyOnly(request); return reply("legacy parent result"); },
-      reply("legacy result integrated"),
-    ]);
-    const [session] = await foreground(faux, manager);
-    const [result] = await followUp(session, manager, 1);
-    assert.match(result.content, /legacy parent result/);
-    assert.equal(faux.state.callCount, 5);
-    await finish(session);
-  });
-
   for (const title of [undefined, "Replay title"]) await t.test(`durable delegate intent replays before pool submission (${title ?? "historical"})`, async () => {
     const faux = fauxProvider({ provider: "dokana-replay-delegate" });
     const manager = SessionManager.create(cwd, sessionDir);
-    const owner = createHash("sha256").update(JSON.stringify([cwd, manager.getSessionId()])).digest("hex");
+    const owner = ownerOf(manager);
     const task = "finish the interrupted task";
     manager.appendMessage({ role: "user", content: [{ type: "text", text: "Delegate the task" }], timestamp: Date.now() });
     const call = manager.appendMessage(reply(fauxToolCall("delegate", { task, title }, { id: "reused-call-id" }), { stopReason: "toolUse" }));
@@ -335,13 +309,13 @@ test("real SDK foreground, branch-local delivery, restart dedup and interrupted 
     finally { journal.close(); }
   });
 
-  await t.test("a registered specialist is not a valid foreground replay target", async () => {
+  await t.test("replay rejects missing and unauthorized foreground targets", async () => {
     const { createHost } = await import("./host.mjs");
-    for (const role of ["oracle", "deep-worker"]) {
+    for (const role of [undefined, null, "oracle", "deep-worker"]) {
       const manager = SessionManager.create(cwd, sessionDir);
-      const owner = createHash("sha256").update(JSON.stringify([cwd, manager.getSessionId()])).digest("hex");
+      const owner = ownerOf(manager);
       manager.appendCustomEntry("pi-dokana:request", { owner, key: "invalid-target", task: "must not run", role });
-      await assert.rejects(createHost({}).open({ cwd, sessionManager: manager }), /Delegate role is not allowed for Jester/);
+      await assert.rejects(createHost({}).open({ cwd, sessionManager: manager }), role == null ? /missing worker role/ : /Delegate role is not allowed for Jester/);
     }
   });
 
@@ -363,7 +337,7 @@ test("real SDK foreground, branch-local delivery, restart dedup and interrupted 
     await t.test(`historical ${variant} re-delegation receipt on resume`, async () => {
       const faux = fauxProvider({ provider: `dokana-review-${variant}` });
       const manager = SessionManager.create(cwd, sessionDir);
-      const owner = createHash("sha256").update(JSON.stringify([cwd, manager.getSessionId()])).digest("hex");
+      const owner = ownerOf(manager);
       const first = manager.appendMessage(delegate("start"));
       const firstKey = `${first}:reused-call-id`;
       manager.appendCustomMessageEntry("pi-dokana:result", "first worker result", true, { owner, id: "first", key: firstKey });

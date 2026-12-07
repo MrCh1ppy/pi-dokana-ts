@@ -1,10 +1,29 @@
 import { Type } from "typebox";
+import { Check } from "typebox/value";
+
+export const delegateTool = {
+  name: "delegate", label: "Delegate",
+  parameters: Type.Object({
+    task: Type.String({ minLength: 1 }),
+    title: Type.String({ minLength: 1, maxLength: 60, description: "Short, human-readable title for task status (1–60 characters; omit surrounding whitespace)." }),
+    role: Type.Optional(Type.String({ description: "Target role ID; omit if only one is allowed" })),
+  }, { additionalProperties: false }),
+};
 
 export const taskStatusTool = {
   name: "task_status", label: "Task status",
   description: "Read scoped task status without waking or changing workers. Use runId to select a run, tree to include descendants, or taskId to filter results. By default the list omits completed, failed, and cancelled runs; IDs, tree: true, or includeCompleted: true include them.",
   parameters: Type.Object({ taskId: Type.Optional(Type.String()), runId: Type.Optional(Type.String()), tree: Type.Optional(Type.Boolean()), includeCompleted: Type.Optional(Type.Boolean()) }, { additionalProperties: false }),
 };
+export function scopedStatus(source, scope, input) {
+  if (!Check(taskStatusTool.parameters, input)) throw new TypeError("Invalid task_status input");
+  const { runId, taskId, tree, includeCompleted } = input;
+  // Check authorization before filtering by a task ID that may match nothing.
+  const rows = source.status({ ...scope, runId, tree, includeCompleted, taskId: runId === undefined ? taskId : undefined });
+  if (runId !== undefined && !rows.length) throw new Error("Unknown or unauthorized runId");
+  return runId !== undefined && taskId !== undefined ? rows.filter(row => row.taskId === taskId) : rows;
+}
+
 const readTools = ["read", "grep", "find", "ls"];
 const codingTools = ["read", "bash", "edit", "write", "grep", "find", "ls"];
 const policy = (id, display, tools, prompt, allowedTargets = []) => ({
@@ -46,30 +65,27 @@ const workers = Object.fromEntries([
     "Handle complex implementation or explicitly read-only diagnosis across related components. Establish behavior and risks before changes and validate proportionally. Stop before expanding the objective or taking materially consequential action without clear authorization."),
 ].map((worker) => [worker.id, worker]));
 
-const legacy = policy(null, "Worker", ["delegate"],
-  "Complete the assigned task. Preserve any explicitly requested remaining steps and stopping condition across delegation; continue those steps after child results before answering. Answer directly when appropriate, or delegate one self-contained child task at a time. Use task_status for progress.");
+export const roleIds = Object.freeze([jester.id, ...Object.keys(workers)]);
 
-export function workerPolicy(role = null) {
-  if (role === null) return legacy;
+export function workerPolicy(role) {
   if (typeof role === "string" && Object.hasOwn(workers, role)) return workers[role];
   throw new Error("Unsupported worker role");
 }
 
 export function parseDelegation(caller, input) {
   if (!input || typeof input !== "object" || Array.isArray(input) ||
-      !Object.hasOwn(input, "task") || Object.keys(input).some((key) => !["task", "title", "role"].includes(key))) {
+      !Object.hasOwn(input, "task") || Object.keys(input).some((key) => !Object.hasOwn(delegateTool.parameters.properties, key))) {
     throw new TypeError("Invalid delegate input");
   }
   const { task } = input;
   const role = Object.hasOwn(input, "role") ? input.role : undefined;
   if (typeof task !== "string" || !task.trim()) throw new Error("delegate requires a non-empty task");
   const title = Object.hasOwn(input, "title") && typeof input.title === "string" ? input.title.trim() : "";
-  if (!title || title.length > 60) throw new Error("delegate requires a title of 1–60 characters after trimming");
+  if (!title || title.length > delegateTool.parameters.properties.title.maxLength) throw new Error("delegate requires a title of 1–60 characters after trimming");
   return { task: task.trim(), title, role: resolveDelegationRole(caller, role) };
 }
 
 export function resolveDelegationRole(caller, role) {
-  if (role === undefined && caller === legacy) return null;
   if (role === undefined && caller.allowedTargets.length > 1) throw new Error("delegate requires an explicit role");
   const target = role === undefined ? caller.allowedTargets[0] : role;
   if (!caller.tools.includes("delegate") || typeof target !== "string" ||

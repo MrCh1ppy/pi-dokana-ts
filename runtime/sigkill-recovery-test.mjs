@@ -6,14 +6,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { Journal } from "../src/journal.mjs";
+import { Journal } from "./journal.mjs";
 
 const script=fileURLToPath(import.meta.url);
 if(process.argv[2]==="worker") {
   const [mode,stateDir,cwd,signals]=process.argv.slice(3);
   process.env.PI_CODING_AGENT_DIR=join(stateDir,"agent"); process.env.PI_OFFLINE="1"; process.env.JITI_FS_CACHE="0";
   const { fauxProvider,fauxAssistantMessage:reply,fauxToolCall }=await import("@earendil-works/pi-ai/providers/faux");
-  const { openHostNode }=await import("../../runtime/host-node.mjs");
+  const { openHostNode }=await import("./host-node.mjs");
   const { createPool }=await import("./pool.mjs");
   if(mode==="owner-probe") {
     try { createPool({stateDir,cwd,openNode:async()=>{}}); throw new Error("owner conflict was not detected"); }
@@ -50,7 +50,7 @@ if(process.argv[2]==="worker") {
   }});
   let id;
    if(mode==="crash") id=pool.submit({key:"stable-B",task:"TASK_B_SENTINEL",role:"alfred"}).id;
-  else if(mode==="active-crash") id=pool.submit({key:"uncertain-run",task:"TASK_UNCERTAIN"}).id;
+  else if(mode==="active-crash") id=pool.submit({key:"uncertain-run",task:"TASK_UNCERTAIN",role:"alfred"}).id;
   else {const journal=new Journal(join(stateDir,"journal.sqlite"));id=journal.rootByKey("stable-B");journal.close();}
   if(mode==="inspect") {const uncertain=new Journal(join(stateDir,"journal.sqlite"));const uncertainId=uncertain.rootByKey("uncertain-run");uncertain.close();await pool.start();writeFileSync(join(signals,"uncertain.json"),JSON.stringify(pool.get(uncertainId)));await pool.close();process.exit(0);}
   if(!id)throw new Error("root task missing");

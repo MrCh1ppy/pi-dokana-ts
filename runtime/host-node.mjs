@@ -1,17 +1,8 @@
 import { lstatSync, mkdirSync } from "node:fs";
 import { dirname, extname, join } from "node:path";
 import { createAgentSession, createExtensionRuntime, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
-import { Type } from "typebox";
-import { parseDelegation, taskStatusTool, workerPolicy } from "./roles.mjs";
-
-export const delegateTool = {
-  name: "delegate", label: "Delegate",
-  parameters: Type.Object({
-    task: Type.String({ minLength: 1 }),
-    title: Type.String({ minLength: 1, maxLength: 60, description: "Short, human-readable title for task status (1–60 characters; omit surrounding whitespace)." }),
-    role: Type.Optional(Type.String({ description: "Target role ID; omit if only one is allowed" })),
-  }, { additionalProperties: false }),
-};
+import { delegateTool, parseDelegation, taskStatusTool, workerPolicy } from "./roles.mjs";
+import { loadConfig, resolveRole } from "./config.mjs";
 
 export function delegateKey(manager, callId) {
   // A provider can reuse call IDs across turns; dedup by the persisted assistant call.
@@ -28,7 +19,8 @@ export const hasModelStream = (ctx) => !!ctx?.model && !["unknown", "pi-virtual"
 export async function openHostNode({ cwd, stateDir, sessionFile, onEvent, role }, ctx) {
   if (!hasModelStream(ctx)) throw new Error("No foreground model stream available");
   const policy = workerPolicy(role);
-  const { model, modelRegistry } = ctx;
+  const { modelRegistry } = ctx;
+  const { model, thinkingLevel } = resolveRole(loadConfig(cwd), role, ctx);
   const stream = streamMethod(modelRegistry).bind(modelRegistry);
   const sessions = join(stateDir, "nodes");
   mkdirSync(sessions, { recursive: true, mode: 0o700 });
@@ -58,7 +50,7 @@ export async function openHostNode({ cwd, stateDir, sessionFile, onEvent, role }
     reload: async () => {},
   };
   const { session } = await createAgentSession({
-    cwd, agentDir: stateDir, sessionManager, resourceLoader, modelRuntime, model, thinkingLevel: "off",
+    cwd, agentDir: stateDir, sessionManager, resourceLoader, modelRuntime, model, thinkingLevel,
     settingsManager: SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false }, cacheWarming: "off" }),
     tools: [...policy.tools],
     customTools: [{

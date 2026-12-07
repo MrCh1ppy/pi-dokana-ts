@@ -1,10 +1,9 @@
 import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { resolve } from "node:path";
-import { Check } from "typebox/value";
-import { createPool } from "../worker-spike/runtime/pool.mjs";
+import { createPool } from "./pool.mjs";
 import { delegateKey, hasModelStream, openHostNode } from "./host-node.mjs";
-import { jester, parseDelegation, resolveDelegationRole, taskStatusTool } from "./roles.mjs";
+import { jester, parseDelegation, resolveDelegationRole, scopedStatus } from "./roles.mjs";
 
 const REQUEST = "pi-dokana:request";
 const ANCHOR = "pi-dokana:anchor";
@@ -144,8 +143,8 @@ export function createHost(pi) {
           if (entry.type !== "custom" || entry.data?.owner !== scope) continue;
           if (entry.customType === REQUEST) {
             const { key, task, title = null, role: savedRole } = entry.data;
-            // A pre-role intent may be replayed, but never with the new role's tools.
-            const role = savedRole == null ? null : resolveDelegationRole(jester, savedRole);
+            if (savedRole == null) throw new Error("Unsupported request: missing worker role");
+            const role = resolveDelegationRole(jester, savedRole);
             if (seen.has(key)) {
               const row = host.pool.byKey(key);
               if (row?.task === task && row.role === role) host.requests.set(key, { id: row.id, anchor: entry.id });
@@ -225,15 +224,9 @@ export function createHost(pi) {
     status(ctx, input) {
       const host = active;
       if (!host || host.owner !== owner(ctx)) throw new Error("No status access for this foreground session");
-      if (!Check(taskStatusTool.parameters, input)) throw new TypeError("Invalid task_status input");
-      const { runId, taskId, tree, includeCompleted } = input;
       const branch = host.ctx.sessionManager.getBranch();
       const rootIds = branchRequests(host, branch).map(([, { id }]) => id);
-      if (runId === undefined) return host.pool.status({ rootIds, taskId, tree, includeCompleted });
-      // Check run authorization before the taskId filter, which may match nothing.
-      const rows = host.pool.status({ rootIds, runId, tree, includeCompleted });
-      if (!rows.length) throw new Error("Unknown or unauthorized runId");
-      return taskId === undefined ? rows : rows.filter((row) => row.taskId === taskId);
+      return scopedStatus(host.pool, { rootIds }, input);
     },
   };
 }

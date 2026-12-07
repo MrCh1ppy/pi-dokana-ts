@@ -19,11 +19,11 @@ export class Journal {
       CREATE TABLE IF NOT EXISTS owner(id INTEGER PRIMARY KEY CHECK(id=1), token TEXT NOT NULL, pid INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS root_keys(key TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id));`);
       const hasColumn=(table,name)=>this.db.prepare(`PRAGMA table_info(${table})`).all().some(col=>col.name===name);
-      if(!hasColumn("runs","error") || !hasColumn("events","at") || !hasColumn("runs","role") || !hasColumn("tasks","title")) this.transaction(() => {
+      if(!hasColumn("runs","role") || this.db.prepare("SELECT 1 FROM runs WHERE role IS NULL LIMIT 1").get()) throw new Error("Unsupported journal: missing worker role");
+      if(!hasColumn("runs","error") || !hasColumn("events","at") || !hasColumn("tasks","title")) this.transaction(() => {
         // Recheck under the writer lock. Leave historical rows (and their unknown times) intact.
         if(!hasColumn("runs","error")) this.db.exec("ALTER TABLE runs ADD COLUMN error TEXT");
         if(!hasColumn("events","at")) this.db.exec("ALTER TABLE events ADD COLUMN at TEXT");
-        if(!hasColumn("runs","role")) this.db.exec("ALTER TABLE runs ADD COLUMN role TEXT");
         if(!hasColumn("tasks","title")) this.db.exec("ALTER TABLE tasks ADD COLUMN title TEXT");
       });
     } catch(error) { this.db.close(); throw error; }
@@ -32,8 +32,12 @@ export class Journal {
   acquire(token) { return this.transaction(() => { const old=this.db.prepare("SELECT pid FROM owner WHERE id=1").get(); if(old){ let alive=true; try{process.kill(old.pid,0);}catch(e){if(e.code==="ESRCH")alive=false;else throw e;} if(alive)throw new Error("Pool already owned"); this.db.prepare("DELETE FROM owner WHERE id=1").run(); } this.db.prepare("INSERT INTO owner VALUES(1,?,?)").run(token,process.pid); }); }
   release(token) { this.db.prepare("DELETE FROM owner WHERE id=1 AND token=?").run(token); }
   createTask(task,id=randomUUID(),title=null) { this.db.prepare("INSERT INTO tasks(id,task,created_at,title) VALUES(?,?,?,?)").run(id,task,new Date().toISOString(),title); return id; }
-  createRun(taskId,{id=randomUUID(),parentId=null,delegateKey=null,role=null}={}) { this.db.prepare("INSERT INTO runs(id,task_id,parent_id,delegate_key,role,state) VALUES(?,?,?,?,?,'queued')").run(id,taskId,parentId,delegateKey,role); return id; }
-  dispatch(task, { key, id=randomUUID(), taskId=randomUUID(), role=null, title=null }={}) {
+  createRun(taskId,{id=randomUUID(),parentId=null,delegateKey=null,role}={}) {
+    if(typeof role !== "string" || !role.trim()) throw new Error("Missing worker role");
+    this.db.prepare("INSERT INTO runs(id,task_id,parent_id,delegate_key,role,state) VALUES(?,?,?,?,?,'queued')").run(id,taskId,parentId,delegateKey,role);
+    return id;
+  }
+  dispatch(task, { key, id=randomUUID(), taskId=randomUUID(), role, title=null }={}) {
     if(typeof key!=="string" || !key.trim()) throw new TypeError("stable key is required");
     if(typeof task!=="string" || !task.trim()) throw new TypeError("task is required");
     return this.transaction(() => {
@@ -53,7 +57,7 @@ export class Journal {
       return {id,state:"queued",created:true};
     });
   }
-  delegate(parent,key,task,attemptId,role=null,title=null) {
+  delegate(parent,key,task,attemptId,role,title=null) {
     if(typeof key!=="string" || !key.trim()) throw new Error("A stable delegate key is required");
     if(typeof task!=="string" || !task.trim()) throw new Error("A non-empty task is required");
     return this.transaction(() => {

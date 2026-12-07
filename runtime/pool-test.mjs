@@ -3,37 +3,34 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createPool } from "./pool.mjs";
-import { Journal } from "../src/journal.mjs";
+import { Journal } from "./journal.mjs";
 
 const dir=await mkdtemp(join(tmpdir(),"persistent-pool-"));
 try {
   const opened=[];
-  const openNode=async ({id,task,sessionFile,onEvent})=>{
+  const openNode=async ({id,task,sessionFile})=>{
     opened.push(id);
-    return {sessionFile:sessionFile??join(dir,`${id}.jsonl`),result:task,session:{
-      sendCustomMessage:async()=>{},waitForIdle:async()=>{},dispose:async()=>{},messages:[]}};
+    return {sessionFile:sessionFile??join(dir,`${id}.jsonl`),result:task,sendCustomMessage:async()=>{}};
   };
   const pool=createPool({stateDir:dir,cwd:dir,openNode});
-  const first=pool.submit({key:"same",task:"persist me"});
-  assert.deepEqual(pool.submit({key:"same",task:"persist me"}),first);
-  assert.throws(()=>pool.submit({key:"same",task:"different task"}),/different task/);
-  const distinct=pool.submit({key:"another",task:"persist me"});
+  const first=pool.submit({role:"alfred",key:"same",task:"persist me"});
+  assert.deepEqual(pool.submit({role:"alfred",key:"same",task:"persist me"}),first);
+  assert.throws(()=>pool.submit({role:"alfred",key:"same",task:"different task"}),/different task/);
+  const distinct=pool.submit({role:"alfred",key:"another",task:"persist me"});
   assert.notEqual(distinct.id,first.id);
   assert.notEqual(pool.get(distinct.id).task_id,pool.get(first.id).task_id);
-  assert.throws(()=>pool.submit({task:"no key"}),/stable key/);
+  assert.throws(()=>pool.submit({role:"alfred",task:"no key"}),/stable key/);
   await pool.start();
-  for(let i=0;i<100&&pool.get(first.id).state!=="completed";i++) await new Promise(r=>setTimeout(r,10));
   assert.equal(pool.get(first.id).result,"persist me");
   assert.deepEqual(new Set(opened),new Set([first.id,distinct.id]));
   await assert.rejects(async()=>createPool({stateDir:dir,cwd:dir,openNode}),/Pool already owned/);
   await pool.close();
   const reopened=createPool({stateDir:dir,cwd:dir,openNode});
-  assert.deepEqual(reopened.submit({key:"same",task:"persist me"}),{id:first.id,state:"completed"});
+  assert.deepEqual(reopened.submit({role:"alfred",key:"same",task:"persist me"}),{id:first.id,state:"completed"});
   assert.equal(reopened.get(first.id).session_file,join(dir,`${first.id}.jsonl`));
   await reopened.start(); assert.equal(opened.length,2); await reopened.close();
   const failing=createPool({stateDir:join(dir,"errors"),cwd:dir,openNode:async()=>{throw new Error("controlled open failure");}});
-  const failed=failing.submit({key:"error-key",task:"fail"});await failing.start();
-  for(let i=0;i<100&&failing.get(failed.id).state!=="failed";i++)await new Promise(r=>setTimeout(r,10));
+  const failed=failing.submit({role:"alfred",key:"error-key",task:"fail"});await failing.start();
   assert.equal(failing.get(failed.id).state,"failed");assert.match(failing.get(failed.id).error,/controlled open failure/);
   await failing.close();
   const stateDir=join(dir,"propagation");
@@ -47,23 +44,23 @@ try {
       if(message.customType==="worker.task") {
         assert.throws(()=>onEvent("task_status",{includeCompleted:"true"}),/Invalid task_status input/);
         initialOnEvent=onEvent;
-        const firstCall=()=>onEvent("delegate",{key:"stable-child-call",task:"child"});
+        const firstCall=()=>onEvent("delegate",{role:"oracle",key:"stable-child-call",task:"child"});
         race=await Promise.allSettled([
           Promise.resolve().then(firstCall),
-          Promise.resolve().then(()=>onEvent("delegate",{key:"competing-call",task:"orphan"})),
+          Promise.resolve().then(()=>onEvent("delegate",{role:"oracle",key:"competing-call",task:"orphan"})),
         ]);
         sameTurnReplay=firstCall();
       } else {
         deliveries.push(message.details);
         if(deliveries.length===1) {
-          try { initialOnEvent("delegate",{key:"stale-call",task:"orphan"}); } catch(error) { staleError=error; }
-          lateReplay=onEvent("delegate",{key:"stable-child-call",task:"child"});
-          secondReceipt=onEvent("delegate",{key:"next-call",task:"second child"});
+          try { initialOnEvent("delegate",{role:"oracle",key:"stale-call",task:"orphan"}); } catch(error) { staleError=error; }
+          lateReplay=onEvent("delegate",{role:"oracle",key:"stable-child-call",task:"child"});
+          secondReceipt=onEvent("delegate",{role:"oracle",key:"next-call",task:"second child"});
         }
       }
-    },waitForIdle:async()=>{},dispose:async()=>{}}};
+    }}};
   }});
-  const parent=propagating.submit({key:"parent-key",task:"parent"});await propagating.start();
+  const parent=propagating.submit({role:"alfred",key:"parent-key",task:"parent"});await propagating.start();
   assert.equal(race[0].status,"fulfilled"); assert.equal(race[1].status,"rejected");
   assert.match(race[1].reason.message,/outstanding child/); assert.match(staleError?.message,/active parent turn/);
   const firstReceipt=race[0].value;

@@ -1,13 +1,21 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createHost } from "./runtime/host.mjs";
-import { delegateTool } from "./runtime/host-node.mjs";
-import { jester, taskStatusTool } from "./runtime/roles.mjs";
+import { delegateTool, jester, taskStatusTool } from "./runtime/roles.mjs";
 
 export default function (pi: ExtensionAPI) {
   const host = createHost(pi);
 
-  pi.on("session_start", (_event, ctx) => {
+  pi.on("session_start", async (_event, ctx) => {
     pi.setActiveTools(jester.tools);
+    const { loadConfig, resolveRole } = await import("./runtime/config.mjs");
+    const agents = loadConfig(ctx.cwd);
+    if (agents.jester) {
+      const { model, thinkingLevel } = resolveRole(agents, "jester", ctx);
+      if (agents.jester.model && !await pi.setModel(model)) {
+        throw new Error(`${agents.jester.modelPath}: agents.jester.model: Pi could not select ${agents.jester.model}`);
+      }
+      pi.setThinkingLevel(thinkingLevel);
+    }
     return host.open(ctx);
   });
   pi.on("session_shutdown", () => host.close());
