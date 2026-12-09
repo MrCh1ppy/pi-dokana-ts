@@ -10,6 +10,7 @@
     "lint": "eslint . --max-warnings 0",
     "check:boundaries": "node scripts/boundaries.mts",
     "test": "npm run typecheck && node scripts/test.mts",
+    "test:pty": "npm run typecheck && python3 scripts/tui.py",
     "check": "npm run typecheck && npm run lint && npm run check:boundaries && node scripts/test.mts"
   },
   "devDependencies": {

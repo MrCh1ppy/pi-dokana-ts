@@ -6,9 +6,7 @@ import { join } from 'node:path';
 import { json } from 'node:stream/consumers';
 import { test } from 'node:test';
 import { AgentSession, ModelRuntime, SessionManager } from '@earendil-works/pi-coding-agent';
-import { piDriver } from '@dokana/engine';
-import { createEngine } from './volatile.js';
-import type { Actor, Delivery } from '@dokana/engine';
+import { openEngine, piDriver, readDelivery } from '@dokana/engine';
 
 interface RequestBody {
   messages: { role: string; content: unknown }[];
@@ -20,17 +18,6 @@ await test('J → A → B → A → J: tool-created child wakes disposed parent 
   const disposed = Promise.withResolvers<undefined>();
   const done = Promise.withResolvers<undefined>();
   const running = Promise.withResolvers<undefined>();
-  const pending = new Map<string, Delivery>();
-  const observed: string[] = [];
-  const store = Object.assign(new Map<string, Actor>(), {
-    enqueue(m: Delivery) { pending.set(m.id, m); },
-    observed(to: string, id: string) {
-      const m = pending.get(id);
-      assert.ok(m?.to === to);
-      observed.push(m.text);
-      pending.delete(id);
-    },
-  });
   const replies: string[] = [];
   const pids: number[] = [];
   const requests: RequestBody[] = [];
@@ -56,7 +43,7 @@ await test('J → A → B → A → J: tool-created child wakes disposed parent 
         bCalls++;
         await disposed.promise;
         if (users.length === 1) {
-          assert.equal(pending.size, 2); // Both sends returned, neither queued input was consumed yet.
+          assert.equal(engine.snapshot().messages.filter(m => m.to === b && m.state === 'attempted').length,2);
           text = 'B-intermediate';
         } else {
           assert.equal(users.length, 3);
@@ -100,11 +87,13 @@ await test('J → A → B → A → J: tool-created child wakes disposed parent 
   const model = modelRuntime.getModel('local', 'mock');
   assert.ok(model, modelRuntime.getError());
   const open = piDriver({ cwd: dir, agentDir: dir, sessionDir: dir, modelRuntime, model,configure:() => ({policy:{spawnProfiles:['B'],sendMessageTo:['child'],stopChildren:true}}) });
-  const root = createEngine('J', (from, text) => {
+  const file = join(dir,'root.jsonl');
+  const engine = openEngine({ identity:{workspace:dir,file,root:'J',branch:null},database:join(dir,'state.sqlite'),
+    current:() => ({workspace:dir,file,pi:'J',leaf:null}),receive({from,text}) {
     assert.equal(from, a);
     replies.push(text);
     if (replies.length === 2) done.resolve(undefined);
-  }, async (...params) => {
+  }, async open(...params) {
     pids.push(process.pid);
     const instance = await open(...params);
     return { ...instance, async close() {
@@ -112,12 +101,14 @@ await test('J → A → B → A → J: tool-created child wakes disposed parent 
       if (params[0].id === a && !originalSession) {
         const session: unknown = dispose.mock.calls.at(-1)?.this;
         assert.ok(session instanceof AgentSession);
-        assert.equal(session.sessionFile, store.get(a)?.history);
+        assert.equal(session.sessionFile, instance.history);
         originalSession = session.sessionId;
         disposed.resolve(undefined);
       }
     } };
-  }, (_id, error) => { done.reject(error); }, store);
+  }, onError:done.reject });
+  t.after(async () => { await engine.close(); });
+  const root = engine.controls;
   a = root.spawn();
   await root.send(a, 'A-task');
   await done.promise;
@@ -125,12 +116,18 @@ await test('J → A → B → A → J: tool-created child wakes disposed parent 
   assert.deepEqual(pids, [process.pid, process.pid, process.pid]);
   assert.equal(requests.length, 7);
   assert.equal(bCalls, 2);
-  assert.deepEqual(observed, ['A-task', 'B-task', 'extra-1', 'extra-2', 'B-answer']);
-  assert.equal(pending.size, 0);
-  const path = store.get(a)?.history;
+  const {messages,sessions} = engine.snapshot();
+  for (const id of [a,b]) {
+    const inbox = messages.filter(m => m.to === id);
+    assert.ok(inbox.every(m => m.state === 'done'));
+    const path = sessions.find(s => s.id === id)?.history;
+    assert.ok(path);
+    assert.deepEqual(SessionManager.open(path).getBranch().flatMap(e => e.type === 'custom_message' ? [readDelivery(e)?.id] : []),inbox.map(m => m.id));
+  }
+  const path = sessions.find(s => s.id === a)?.history;
   assert.ok(path && originalSession);
   assert.equal(SessionManager.open(path).getSessionId(), originalSession);
-  assert.equal(store.get(b)?.parent, a);
+  assert.equal(sessions.find(s => s.id === b)?.parent, a);
   await assert.rejects(root.send(b, 'forbidden'), /direct child/u);
   await assert.rejects(root.stop(b), /direct child/u);
   await root.send(a, 'stop-while-running');
