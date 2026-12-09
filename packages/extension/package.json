@@ -1,0 +1,13 @@
+{
+  "name": "@dokana/extension",
+  "version": "0.0.0",
+  "type": "module",
+  "license": "MIT",
+  "engines": { "node": "24.22.3" },
+  "files": ["dist"],
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" }
+  },
+  "dependencies": { "@dokana/engine": "0.0.0" },
+  "peerDependencies": { "@earendil-works/pi-coding-agent": "1.8.0" }
+}

@@ -1,0 +1,23 @@
+{
+  "name": "pi-dokana",
+  "private": true,
+  "type": "module",
+  "engines": { "node": "24.22.3" },
+  "workspaces": ["packages/engine", "packages/extension"],
+  "scripts": {
+    "build": "tsc -b packages/engine packages/extension",
+    "typecheck": "tsc -b",
+    "lint": "eslint . --max-warnings 0",
+    "check:boundaries": "node scripts/boundaries.mts",
+    "test": "npm run typecheck && node scripts/test.mts",
+    "check": "npm run typecheck && npm run lint && npm run check:boundaries && node scripts/test.mts"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.8.0",
+    "@eslint/js": "10.0.1",
+    "@types/node": "24.19.4",
+    "eslint": "10.16.0",
+    "typescript": "5.9.3",
+    "typescript-eslint": "8.57.0"
+  }
+}

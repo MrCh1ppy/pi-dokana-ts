@@ -1,0 +1,17 @@
+node_modules/
+dist/
+.test-dist/
+*.tsbuildinfo
+*.tgz
+.env
+.env.*
+.pi/
+.pi-dokana/
+.pi-dokana.toml
+auth.json
+auth.json.*
+*.jsonl
+*.sqlite
+*.sqlite-*
+*.db
+*.db-*
