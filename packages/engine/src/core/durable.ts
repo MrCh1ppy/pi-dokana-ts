@@ -231,7 +231,10 @@ export function openEngine(options: Options) {
       if (slots.has(m.to) || tasks.has(m.to) || releasing.has(m.to)) throw new Error('Recipient is busy');
       const proof = diagnose(m);
       if (choice === 'retry' && (actor(m.to)?.stopped || !['no JSONL','not in history','written to context'].includes(proof))) throw new Error(`Unsafe retry: ${proof}`);
+      const reset = choice === 'retry' && proof === 'no JSONL' && m.to !== scope.root;
+      if (reset && (actor(m.to)?.cursor || inbox(m.to).some(x => x.state === 'done'))) throw new Error('Previously committed history missing');
       const replacement = journal.tx(() => {
+        if (reset) db.prepare('UPDATE sessions SET history=NULL,pi=NULL WHERE id=?').run(m.to);
         db.prepare("UPDATE messages SET state='abandoned',reason=? WHERE id=?").run(`${m.reason ?? ''}; ${choice}: ${reason}; ${proof}`, id);
         return choice === 'retry' ? journal.insert(m.from, m.to, m.text, m.kind, m.trigger, id) : undefined;
       });

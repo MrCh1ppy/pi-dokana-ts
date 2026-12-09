@@ -1,0 +1,66 @@
+import assert from 'node:assert/strict';
+import { appendFileSync, existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { defineTool, ModelRuntime, SessionManager } from '@earendil-works/pi-coding-agent';
+import { Type } from 'typebox';
+import { openEngine, piDriver } from '@dokana/engine';
+import type { Delivery } from '@dokana/engine';
+
+const [, , dir, mode] = process.argv;
+assert.ok(dir && mode);
+const database = join(dir,'state.db'), file = join(dir,'root.jsonl');
+const root = existsSync(file) ? SessionManager.open(file) : undefined;
+// Root history is created by the parent test, using a real Pi manager.
+assert.ok(root);
+const rootId = root.getSessionId();
+const signal = (event: string) => { process.send?.(event); };
+function freeze(event: string) { signal(event); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0); }
+const modelRuntime = await ModelRuntime.create({modelsPath:join(dir,'models.json')});
+const model = modelRuntime.getModel('local','mock'); assert.ok(model);
+const driver = piDriver({cwd:dir,agentDir:dir,sessionDir:dir,modelRuntime,model, configure:() => ({tools:[defineTool({
+  name:'count',label:'Count',description:'Increment the durable effect counter',parameters:Type.Object({}), execute() {
+    appendFileSync(join(dir,'effects'),'1\n');
+    if (mode === 'effect') freeze(mode);
+    return Promise.resolve({content:[{type:'text',text:'counted'}],details:{}});
+  },
+})]})});
+const pos = () => ({workspace:dir,pi:rootId,file,leaf:root.getLeafId()});
+const engine = openEngine({database, identity:{workspace:dir,root:rootId,file,branch:null}, current:pos,
+  async open(...params) {
+    const i = await driver(...params);
+    return {...i, async submit(m) {
+      if (mode === 'nojson') freeze(mode);
+      await i.submit(m);
+      if (mode === 'queued' && m.text === 'second') freeze(mode);
+    }};
+  },
+  receive(m: Delivery) {
+    if (mode === 'root') freeze(mode);
+    root.appendCustomMessageEntry('dokana',JSON.stringify(m),true);
+    engine.rootObserved(m); engine.rootSettled(true);
+    signal('received');
+  }, onError(err) { throw err; },
+});
+engine.subscribe(() => {
+  if (mode === 'commit' && engine.snapshot().messages.some(m => m.kind === 'result' && m.state === 'pending')) freeze(mode);
+});
+signal('ready');
+process.on('message', (command: string) => {
+  const run = async () => {
+    if (command === 'start') {
+      const id = engine.controls.spawn();
+      const sent = engine.controls.send(id,'first');
+      if (mode === 'pending') freeze(mode);
+      await sent;
+      if (mode === 'queued') await engine.controls.send(id,'second');
+    } else if (command === 'inspect') {
+      process.send?.(engine.snapshot());
+    } else if (command === 'retry' || command === 'abandon') {
+      const m = engine.snapshot().messages.find(x => x.state === 'needs_review'); assert.ok(m);
+      engine.decide(m.id,command,'operator verified the counter');
+    } else if (command === 'close') {
+      await engine.close(); process.disconnect();
+    }
+  };
+  void run().catch((err: unknown) => { console.error(err); process.exitCode = 1; process.disconnect(); });
+});
