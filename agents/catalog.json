@@ -1,0 +1,28 @@
+{
+  "profiles": {
+    "jester": {
+      "tools": [],
+      "capabilities": {
+        "spawnProfiles": ["alfred"],
+        "sendMessageTo": ["child"],
+        "stopChildren": true
+      }
+    },
+    "alfred": {
+      "tools": [],
+      "capabilities": {
+        "spawnProfiles": ["explorer"],
+        "sendMessageTo": ["parent", "child"],
+        "stopChildren": true
+      }
+    },
+    "explorer": {
+      "tools": ["read", "grep", "find", "ls"],
+      "capabilities": {
+        "spawnProfiles": [],
+        "sendMessageTo": ["parent"],
+        "stopChildren": false
+      }
+    }
+  }
+}
