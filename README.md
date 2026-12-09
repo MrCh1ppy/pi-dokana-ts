@@ -4,6 +4,8 @@ Dokana binds the existing Pi foreground session to a tree of in-process agents. 
 
 ## Verify
 
+Install the pinned Python formatter with `pipx install ruff==0.15.20` and keep `ruff` on PATH. Prettier is locked in npm. `npm run format` formats the hand-written files; `npm run format:check` only checks them. The Node runner reports unit and integration counts separately. For a hands-on failure trace run **`npm run test:pty`**: it prints the packaging and TUI phases, preserves the loopback provider's original exception, and names the expected terminal event on timeout. It invokes the installed artifacts rather than a mocked factory.
+
 Use Node 24.22.3 and Pi 1.8.0. Run `npm ci && npm run check`. This builds the public entries, copies `agents/` into the extension's `dist/agents/`, type-checks the code and fixtures, lints, checks module boundaries, and runs isolated tests. Run `npm run test:pty` separately on Linux with Python 3 (`pty`, `sqlite3`). It installs both packed tarballs together with Pi into a fresh project, then drives the installed interactive CLI with a temporary HOME, workspace and loopback model. Installation needs registry access or `DOKANA_NPM_CACHE=/absolute/path/to/populated-cache` for offline npm installation. Neither suite needs provider credentials.
 
 ## Install in a private environment

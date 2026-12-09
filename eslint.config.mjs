@@ -11,7 +11,11 @@ export default defineConfig(
     files: ['**/*.{ts,mts,mjs}'],
     languageOptions: {
       parserOptions: {
-        project: ['packages/*/tsconfig.json', 'packages/*/test/tsconfig.json', 'scripts/tsconfig.json'],
+        project: [
+          'packages/*/tsconfig.json',
+          'packages/*/test/tsconfig.json',
+          'scripts/tsconfig.json',
+        ],
         tsconfigRootDir: import.meta.dirname,
       },
     },

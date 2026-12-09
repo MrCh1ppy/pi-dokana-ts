@@ -7,25 +7,38 @@ import ts from 'typescript';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const packages = ['engine', 'extension'] as const;
-type Workspace = typeof packages[number];
+type Workspace = (typeof packages)[number];
 
 function violations(workspace: Workspace, filename: string, text: string): string[] {
   const base = resolve(root, 'packages', workspace);
   const from = resolve(base, filename);
-  const allowedDir = resolve(base, filename.startsWith('test/') ? 'test' : filename.startsWith('src/core/') ? 'src/core' : 'src');
+  const allowedDir = resolve(
+    base,
+    filename.startsWith('test/') ? 'test' : filename.startsWith('src/core/') ? 'src/core' : 'src',
+  );
   const source = ts.createSourceFile(from, text, ts.ScriptTarget.Latest, true);
   const errors: string[] = [];
 
   function check(specifier: string): void {
     if (specifier.startsWith('./') || specifier.startsWith('../')) {
       const path = relative(allowedDir, resolve(from, '..', specifier));
-      if (/\.(?:js|mjs|cjs)$/u.test(specifier) && !/[%?#\\]/u.test(specifier)
-        && path !== '..' && !path.startsWith(`..${sep}`) && !path.split(sep).includes('node_modules')) return;
-    } else if ((specifier.startsWith('node:') && isBuiltin(specifier) && specifier !== 'node:module')
-      || (specifier === `@dokana/${workspace}` && !filename.startsWith('src/core/'))
-      || (workspace === 'engine' && (filename.startsWith('src/pi/') || filename.startsWith('test/'))
-        && ['@earendil-works/pi-coding-agent', 'typebox'].includes(specifier))
-      || (workspace === 'extension' && (specifier === '@dokana/engine' || specifier === '@earendil-works/pi-coding-agent'))) {
+      if (
+        /\.(?:js|mjs|cjs)$/u.test(specifier) &&
+        !/[%?#\\]/u.test(specifier) &&
+        path !== '..' &&
+        !path.startsWith(`..${sep}`) &&
+        !path.split(sep).includes('node_modules')
+      )
+        return;
+    } else if (
+      (specifier.startsWith('node:') && isBuiltin(specifier) && specifier !== 'node:module') ||
+      (specifier === `@dokana/${workspace}` && !filename.startsWith('src/core/')) ||
+      (workspace === 'engine' &&
+        (filename.startsWith('src/pi/') || filename.startsWith('test/')) &&
+        ['@earendil-works/pi-coding-agent', 'typebox'].includes(specifier)) ||
+      (workspace === 'extension' &&
+        (specifier === '@dokana/engine' || specifier === '@earendil-works/pi-coding-agent'))
+    ) {
       return;
     }
     errors.push(`${filename}: forbidden module ${specifier}`);
@@ -33,10 +46,15 @@ function violations(workspace: Workspace, filename: string, text: string): strin
 
   function visit(node: ts.Node): void {
     if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
-      if (node.moduleSpecifier && ts.isStringLiteralLike(node.moduleSpecifier)) check(node.moduleSpecifier.text);
+      if (node.moduleSpecifier && ts.isStringLiteralLike(node.moduleSpecifier))
+        check(node.moduleSpecifier.text);
     } else if (ts.isImportTypeNode(node)) {
-      if (ts.isLiteralTypeNode(node.argument) && ts.isStringLiteralLike(node.argument.literal)) check(node.argument.literal.text);
-    } else if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference)) {
+      if (ts.isLiteralTypeNode(node.argument) && ts.isStringLiteralLike(node.argument.literal))
+        check(node.argument.literal.text);
+    } else if (
+      ts.isImportEqualsDeclaration(node) &&
+      ts.isExternalModuleReference(node.moduleReference)
+    ) {
       errors.push(`${filename}: use ESM imports`);
     } else if (ts.isCallExpression(node)) {
       if (ts.isIdentifier(node.expression) && node.expression.text === 'require') {
@@ -50,7 +68,11 @@ function violations(workspace: Workspace, filename: string, text: string): strin
     ts.forEachChild(node, visit);
   }
 
-  for (const reference of [...source.referencedFiles, ...source.typeReferenceDirectives, ...source.libReferenceDirectives]) {
+  for (const reference of [
+    ...source.referencedFiles,
+    ...source.typeReferenceDirectives,
+    ...source.libReferenceDirectives,
+  ]) {
     errors.push(`${filename}: forbidden triple-slash reference ${reference.fileName}`);
   }
   visit(source);
@@ -69,14 +91,21 @@ const rejected: [Workspace, string][] = [
   ['extension', 'import "../../../node_modules/@dokana/engine/dist/index.js";'],
   ['extension', 'import "./helpers";'],
 ];
-for (const [workspace, text] of rejected) assert.equal(violations(workspace, 'src/example.ts', text).length, 1, text);
-assert.deepEqual(violations('extension', 'src/example.ts', 'import "@dokana/engine"; import "./helpers.js";'), []);
+for (const [workspace, text] of rejected)
+  assert.equal(violations(workspace, 'src/example.ts', text).length, 1, text);
+assert.deepEqual(
+  violations('extension', 'src/example.ts', 'import "@dokana/engine"; import "./helpers.js";'),
+  [],
+);
 assert.equal(violations('engine', 'src/core/example.ts', 'import "../pi/driver.js";').length, 1);
 
-const errors = packages.flatMap(workspace => {
+const errors = packages.flatMap((workspace) => {
   const cwd = resolve(root, 'packages', workspace);
-  return globSync(['src/**/*.{ts,mts,cts,js,mjs,cjs}', 'test/**/*.{ts,mts,cts,js,mjs,cjs}'], { cwd })
-    .flatMap(filename => violations(workspace, filename, readFileSync(resolve(cwd, filename), 'utf8')));
+  return globSync(['src/**/*.{ts,mts,cts,js,mjs,cjs}', 'test/**/*.{ts,mts,cts,js,mjs,cjs}'], {
+    cwd,
+  }).flatMap((filename) =>
+    violations(workspace, filename, readFileSync(resolve(cwd, filename), 'utf8')),
+  );
 });
 if (errors.length > 0) {
   console.error(errors.join('\n'));

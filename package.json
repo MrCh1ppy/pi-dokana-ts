@@ -2,22 +2,30 @@
   "name": "pi-dokana",
   "private": true,
   "type": "module",
-  "engines": { "node": "24.22.3" },
-  "workspaces": ["packages/engine", "packages/extension"],
+  "engines": {
+    "node": "24.22.3"
+  },
+  "workspaces": [
+    "packages/engine",
+    "packages/extension"
+  ],
   "scripts": {
+    "format": "prettier --write . && ruff format scripts/tui.py",
+    "format:check": "prettier --check . && ruff format --check scripts/tui.py",
     "build": "tsc -b packages/engine packages/extension && node scripts/copy-agent-assets.mts",
     "typecheck": "tsc -b && node scripts/copy-agent-assets.mts",
     "lint": "eslint . --max-warnings 0",
     "check:boundaries": "node scripts/boundaries.mts",
     "test": "npm run typecheck && node scripts/test.mts",
     "test:pty": "npm run typecheck && python3 scripts/tui.py",
-    "check": "npm run typecheck && npm run lint && npm run check:boundaries && node scripts/test.mts"
+    "check": "npm run format:check && npm run typecheck && npm run lint && npm run check:boundaries && node scripts/test.mts"
   },
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "1.8.0",
     "@eslint/js": "10.0.1",
     "@types/node": "24.19.4",
     "eslint": "10.16.0",
+    "prettier": "3.8.5",
     "typescript": "5.9.3",
     "typescript-eslint": "8.57.0"
   }

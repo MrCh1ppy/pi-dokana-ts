@@ -8,9 +8,9 @@ const messageTargets = ['parent', 'child'] as const;
 const profileName = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/u;
 const bundledAssets = new URL('./agents/', import.meta.url);
 
-export type BuiltinTool = typeof builtinTools[number];
-export type ThinkingLevel = typeof thinkingLevels[number];
-export type MessageTarget = typeof messageTargets[number];
+export type BuiltinTool = (typeof builtinTools)[number];
+export type ThinkingLevel = (typeof thinkingLevels)[number];
+export type MessageTarget = (typeof messageTargets)[number];
 
 export interface ModelSelection {
   readonly provider: string;
@@ -42,11 +42,19 @@ function invalid(location: string, message: string): never {
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    && Object.getPrototypeOf(value) === Object.prototype;
+  return (
+    value !== null &&
+    typeof value === 'object' &&
+    !Array.isArray(value) &&
+    Object.getPrototypeOf(value) === Object.prototype
+  );
 }
 
-function object(value: unknown, location: string, fields?: readonly string[]): Record<string, unknown> {
+function object(
+  value: unknown,
+  location: string,
+  fields?: readonly string[],
+): Record<string, unknown> {
   if (!isRecord(value)) invalid(location, 'expected an object');
   for (const field of Object.keys(value)) {
     if (fields && !fields.includes(field)) invalid(location, `unknown field ${field}`);
@@ -54,18 +62,27 @@ function object(value: unknown, location: string, fields?: readonly string[]): R
   return value;
 }
 
-function matchingString(value: unknown, location: string, pattern: RegExp, expected: string): string {
+function matchingString(
+  value: unknown,
+  location: string,
+  pattern: RegExp,
+  expected: string,
+): string {
   if (typeof value !== 'string' || !pattern.test(value)) invalid(location, `expected ${expected}`);
   return value;
 }
 
 function enumValue<T extends string>(value: unknown, location: string, choices: readonly T[]): T {
-  const match = choices.find(choice => choice === value);
+  const match = choices.find((choice) => choice === value);
   if (match === undefined) invalid(location, `expected one of ${choices.join(', ')}`);
   return match;
 }
 
-function uniqueList<T>(value: unknown, location: string, parse: (item: unknown, path: string) => T): readonly T[] {
+function uniqueList<T>(
+  value: unknown,
+  location: string,
+  parse: (item: unknown, path: string) => T,
+): readonly T[] {
   if (!Array.isArray(value)) invalid(location, 'expected an array');
   const items: readonly unknown[] = value;
   const parsed = items.map((item, index) => parse(item, `${location}[${index.toString()}]`));
@@ -76,17 +93,33 @@ function uniqueList<T>(value: unknown, location: string, parse: (item: unknown, 
 function parseModel(value: unknown, location: string): ModelSelection {
   const model = object(value, location, ['provider', 'id']);
   return Object.freeze({
-    provider: matchingString(model['provider'], `${location}.provider`, /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/u, 'a provider name'),
-    id: matchingString(model['id'], `${location}.id`, /^\S+$/u, 'a non-empty model ID without whitespace'),
+    provider: matchingString(
+      model['provider'],
+      `${location}.provider`,
+      /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/u,
+      'a provider name',
+    ),
+    id: matchingString(
+      model['id'],
+      `${location}.id`,
+      /^\S+$/u,
+      'a non-empty model ID without whitespace',
+    ),
   });
 }
 
 function parseCapabilities(value: unknown, location: string): RoleCapabilities {
   const capabilities = object(value, location, ['spawnProfiles', 'sendMessageTo', 'stopChildren']);
-  const spawnProfiles = uniqueList(capabilities['spawnProfiles'], `${location}.spawnProfiles`, (item, path) =>
-    matchingString(item, path, profileName, 'a profile name'));
-  const sendMessageTo = uniqueList(capabilities['sendMessageTo'], `${location}.sendMessageTo`, (item, path) =>
-    enumValue(item, path, messageTargets));
+  const spawnProfiles = uniqueList(
+    capabilities['spawnProfiles'],
+    `${location}.spawnProfiles`,
+    (item, path) => matchingString(item, path, profileName, 'a profile name'),
+  );
+  const sendMessageTo = uniqueList(
+    capabilities['sendMessageTo'],
+    `${location}.sendMessageTo`,
+    (item, path) => enumValue(item, path, messageTargets),
+  );
   const stopChildren = capabilities['stopChildren'];
   if (typeof stopChildren !== 'boolean') invalid(`${location}.stopChildren`, 'expected a boolean');
   if (spawnProfiles.length === 0 && (sendMessageTo.includes('child') || stopChildren)) {
@@ -114,10 +147,14 @@ function readJson(path: string): unknown {
 }
 
 /** Read only bundled assets or explicit file URLs. No cwd, environment, or code discovery. */
-export function loadRoleConfiguration(options: { assetsDir?: URL; rootConfig?: URL } = {}): RoleConfiguration {
+export function loadRoleConfiguration(
+  options: { assetsDir?: URL; rootConfig?: URL } = {},
+): RoleConfiguration {
   const assets = fileURLToPath(options.assetsDir ?? bundledAssets);
   const catalogPath = join(assets, 'catalog.json');
-  const rootPath = options.rootConfig ? fileURLToPath(options.rootConfig) : join(assets, 'default-root.json');
+  const rootPath = options.rootConfig
+    ? fileURLToPath(options.rootConfig)
+    : join(assets, 'default-root.json');
   const catalog = object(readJson(catalogPath), catalogPath, ['profiles']);
   const definitions = object(catalog['profiles'], `${catalogPath}: profiles`);
   const profiles = new Map<string, RoleProfile>();
@@ -126,26 +163,40 @@ export function loadRoleConfiguration(options: { assetsDir?: URL; rootConfig?: U
     const location = `${catalogPath}: profiles.${name}`;
     matchingString(name, location, profileName, 'a lowercase profile name');
     const fields = object(definition, location, ['model', 'thinking', 'tools', 'capabilities']);
-    const model = Object.hasOwn(fields, 'model') ? parseModel(fields['model'], `${location}.model`) : undefined;
+    const model = Object.hasOwn(fields, 'model')
+      ? parseModel(fields['model'], `${location}.model`)
+      : undefined;
     const thinking = Object.hasOwn(fields, 'thinking')
       ? enumValue(fields['thinking'], `${location}.thinking`, thinkingLevels)
       : undefined;
-    const tools = uniqueList(fields['tools'], `${location}.tools`, (item, path) => enumValue(item, path, builtinTools));
+    const tools = uniqueList(fields['tools'], `${location}.tools`, (item, path) =>
+      enumValue(item, path, builtinTools),
+    );
     const capabilities = parseCapabilities(fields['capabilities'], `${location}.capabilities`);
     const promptPath = join(assets, `${name}.md`);
     const prompt = readText(promptPath).trim();
     if (!prompt) invalid(promptPath, 'expected a non-empty prompt');
 
-    profiles.set(name, Object.freeze({
-      name, prompt, tools, capabilities,
-      ...(model === undefined ? {} : { model }),
-      ...(thinking === undefined ? {} : { thinking }),
-    }));
+    profiles.set(
+      name,
+      Object.freeze({
+        name,
+        prompt,
+        tools,
+        capabilities,
+        ...(model === undefined ? {} : { model }),
+        ...(thinking === undefined ? {} : { thinking }),
+      }),
+    );
   }
 
   for (const profile of profiles.values()) {
     for (const child of profile.capabilities.spawnProfiles) {
-      if (!profiles.has(child)) invalid(`${catalogPath}: profiles.${profile.name}.capabilities.spawnProfiles`, `unknown profile ${child}`);
+      if (!profiles.has(child))
+        invalid(
+          `${catalogPath}: profiles.${profile.name}.capabilities.spawnProfiles`,
+          `unknown profile ${child}`,
+        );
     }
   }
 
@@ -154,7 +205,12 @@ export function loadRoleConfiguration(options: { assetsDir?: URL; rootConfig?: U
   }
 
   const selection = object(readJson(rootPath), rootPath, ['rootProfile']);
-  const rootName = matchingString(selection['rootProfile'], `${rootPath}: rootProfile`, profileName, 'a profile name');
+  const rootName = matchingString(
+    selection['rootProfile'],
+    `${rootPath}: rootProfile`,
+    profileName,
+    'a profile name',
+  );
   const root = profiles.get(rootName) ?? invalid(rootPath, `unknown root profile ${rootName}`);
   return Object.freeze({ root, getProfile });
 }

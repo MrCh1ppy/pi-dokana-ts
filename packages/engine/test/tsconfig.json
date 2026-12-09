@@ -1,6 +1,10 @@
 {
   "extends": "../tsconfig.json",
-  "compilerOptions": { "rootDir": ".", "outDir": "../.test-dist", "tsBuildInfoFile": "../.test.tsbuildinfo" },
+  "compilerOptions": {
+    "rootDir": ".",
+    "outDir": "../.test-dist",
+    "tsBuildInfoFile": "../.test.tsbuildinfo"
+  },
   "include": ["**/*.ts"],
   "references": [{ "path": ".." }]
 }
