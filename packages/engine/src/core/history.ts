@@ -1,8 +1,9 @@
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import type { Delivery } from './engine.js';
+import { readDelivery } from './mail.js';
 
 export interface Position { file: string; pi: string; leaf: string | null }
-interface Entry { id: string; parentId: string | null; type: string; message?: {role: string; content: unknown}; customType?: string; content?: unknown }
+interface Entry { id: string; parentId: string | null; type: string; message?: {role: string; content: unknown}; customType?: string; content?: unknown; details?: { id?: unknown } }
 
 /** Read only. SessionManager.open() may create/repair a file, so never use it to probe evidence. */
 export function history(file: string, pi: string, workspace: string, leaf?: string | null) {
@@ -21,20 +22,14 @@ export function history(file: string, pi: string, workspace: string, leaf?: stri
     if (!e || active.has(id)) throw new Error('Invalid history branch');
     active.add(id); id = e.parentId;
   }
-  return { tip, active, evidence(m: Delivery, anchor: string | null, custom: boolean) {
+  return { tip, active, evidence(m: Delivery, anchor: string | null) {
     if (anchor && !active.has(anchor)) return 'wrong branch';
     let match: string | undefined;
     for (const e of entries) {
-      const content = e.type === 'message' && e.message?.role === 'user' ? e.message.content
-        : e.type === 'custom_message' && e.customType === 'dokana' ? e.content : undefined;
-      const text = typeof content === 'string' ? content : Array.isArray(content)
-        ? (content as {type: string; text?: string}[]).filter(b => b.type === 'text').map(b => b.text).join('') : '';
-      if (!text.includes(m.id)) continue;
-      let candidate: Partial<Delivery>;
-      try { candidate = JSON.parse(text) as Partial<Delivery>; } catch { continue; }
-      if (candidate.id !== m.id) continue;
-      if (custom !== (e.type === 'custom_message')) return 'wrong message kind';
-      if (match || candidate.from !== m.from || candidate.to !== m.to || candidate.text !== m.text) return 'conflicting message ID';
+      if (e.details?.id !== m.id) continue;
+      if (e.type !== 'custom_message' || e.customType !== 'dokana') return 'wrong message kind';
+      const candidate = readDelivery(e);
+      if (match || candidate?.from !== m.from || candidate.to !== m.to || candidate.text !== m.text) return 'conflicting message ID';
       if (!active.has(e.id)) return 'message on another branch';
       if (anchor) {
         let parent = e.parentId;

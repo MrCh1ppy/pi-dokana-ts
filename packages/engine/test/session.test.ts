@@ -6,7 +6,8 @@ import { join } from 'node:path';
 import { json } from 'node:stream/consumers';
 import { test } from 'node:test';
 import { AgentSession, ModelRuntime, SessionManager } from '@earendil-works/pi-coding-agent';
-import { createEngine, piDriver } from '@dokana/engine';
+import { piDriver } from '@dokana/engine';
+import { createEngine } from './volatile.js';
 import type { Actor, Delivery } from '@dokana/engine';
 
 interface RequestBody {
@@ -44,7 +45,7 @@ await test('J → A → B → A → J: tool-created child wakes disposed parent 
     async function respond() {
       const body = await json(req) as RequestBody;
       requests.push(body);
-      assert.deepEqual(body.tools.map(x => x.function.name).sort(), ['send', 'spawn', 'stop']);
+      assert.deepEqual(body.tools.map(x => x.function.name).sort(), ['send_message', 'spawn_agent', 'stop_agent']);
       const users = body.messages.filter(x => x.role === 'user').map(x => JSON.stringify(x.content));
       const tools = body.messages.filter(x => x.role === 'tool');
       let text = '', name = '', args = {};
@@ -58,7 +59,7 @@ await test('J → A → B → A → J: tool-created child wakes disposed parent 
           assert.equal(pending.size, 2); // Both sends returned, neither queued input was consumed yet.
           text = 'B-intermediate';
         } else {
-          assert.equal(users.length, 3); // Native follow-up mode "all", in order.
+          assert.equal(users.length, 3);
           assert.ok(users[1]?.includes('extra-1') && users[2]?.includes('extra-2'));
           text = 'B-answer';
         }
@@ -67,14 +68,14 @@ await test('J → A → B → A → J: tool-created child wakes disposed parent 
         assert.ok(body.messages.some(x => x.role === 'assistant' && x.content === 'A-first'));
         text = 'A-second';
       } else if (tools.length === 0) {
-        name = 'spawn';
+        name = 'spawn_agent'; args = { profile:'B',message:'B-task' };
       } else if (tools.length === 1) {
         const id = /[\da-f-]{36}/u.exec(JSON.stringify(tools[0]?.content))?.[0];
         assert.ok(id);
         b = id;
-        name = 'send'; args = { to: b, text: 'B-task' };
-      } else if (tools.length < 4) {
-        name = 'send'; args = { to: b, text: `extra-${String(tools.length - 1)}` };
+        name = 'send_message'; args = { target:b, content:'extra-1' };
+      } else if (tools.length === 2) {
+        name = 'send_message'; args = { target:b, content:'extra-2' };
       } else {
         assert.ok(JSON.stringify(tools[1]).includes('Submitted'));
         text = 'A-first';
@@ -98,7 +99,7 @@ await test('J → A → B → A → J: tool-created child wakes disposed parent 
   const modelRuntime = await ModelRuntime.create({ modelsPath });
   const model = modelRuntime.getModel('local', 'mock');
   assert.ok(model, modelRuntime.getError());
-  const open = piDriver({ cwd: dir, agentDir: dir, sessionDir: dir, modelRuntime, model });
+  const open = piDriver({ cwd: dir, agentDir: dir, sessionDir: dir, modelRuntime, model,configure:() => ({policy:{spawnProfiles:['B'],sendMessageTo:['child'],stopChildren:true}}) });
   const root = createEngine('J', (from, text) => {
     assert.equal(from, a);
     replies.push(text);
@@ -122,7 +123,7 @@ await test('J → A → B → A → J: tool-created child wakes disposed parent 
   await done.promise;
   assert.deepEqual(replies, ['A-first', 'A-second']);
   assert.deepEqual(pids, [process.pid, process.pid, process.pid]);
-  assert.equal(requests.length, 8);
+  assert.equal(requests.length, 7);
   assert.equal(bCalls, 2);
   assert.deepEqual(observed, ['A-task', 'B-task', 'extra-1', 'extra-2', 'B-answer']);
   assert.equal(pending.size, 0);

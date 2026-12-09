@@ -3,7 +3,7 @@ import { appendFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { defineTool, ModelRuntime, SessionManager } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
-import { openEngine, piDriver } from '@dokana/engine';
+import { agentMessage, openEngine, piDriver } from '@dokana/engine';
 import type { Delivery } from '@dokana/engine';
 
 const [, , dir, mode] = process.argv;
@@ -37,7 +37,7 @@ const engine = openEngine({database, identity:{workspace:dir,root:rootId,file,br
   },
   receive(m: Delivery) {
     if (mode === 'root') freeze(mode);
-    root.appendCustomMessageEntry('dokana',JSON.stringify(m),true);
+    const mail = agentMessage(m); root.appendCustomMessageEntry('dokana',mail.content,true,mail.details);
     engine.rootObserved(m); engine.rootSettled(true);
     signal('received');
   }, onError(err) { throw err; },

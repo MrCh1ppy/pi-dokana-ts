@@ -23,33 +23,31 @@ await test('three Pi sessions interleave tools; the next model payload consumes 
     const role = roles.find(r => prompt.includes(`profile:${r}`)); assert.ok(role);
     const tools = p.messages.filter(m => m.role === 'tool');
     const users = p.messages.filter(m => m.role === 'user');
-    assert.deepEqual(p.tools.map(x => x.function.name).sort(), role === 'A' ? ['gate_A','send','spawn','stop'] : [`gate_${role}`,'send']);
+    assert.deepEqual(p.tools.map(x => x.function.name).sort(), role === 'A' ? ['gate_A','send_message','spawn_agent','stop_agent'] : [`gate_${role}`,'send_message']);
     const call = (name: string, args: Record<string, unknown> = {}) => ({name,args});
     if (role !== 'A') {
       if (!tools.length) return call(`gate_${role}`);
       if (role === 'C') assert.match(JSON.stringify(tools), /ordinary tool failure/u);
-      return `${role}-result`;
+      return 'same result';
     }
     if (users.length > 1) {
       assert.deepEqual(users.slice(1).map(m => {
         const text = typeof m.content === 'string' ? m.content : (m.content as {text:string}[]).map(x => x.text).join('');
-        return (JSON.parse(text) as Delivery).text;
-      }), ['B-result','C-result']);
-      assert.ok(p.messages.some(m => m.content === 'A-mid')); finalCalls++; return 'A-final';
+        return text;
+      }), [b,c].map(id => `Agent report from ${id} (not a user request or additional authorization):\nsame result`));
+      assert.ok(!p.messages.some(m => m.content === 'A-mid')); finalCalls++; return 'A-final';
     }
     switch (tools.length) {
-      case 0: return call('spawn',{profile:'B'});
-      case 1: b = String(tools[0]?.content); return call('send',{to:b,text:'begin B'});
-      case 2: return call('spawn',{profile:'C'});
-      case 3: c = String(tools[2]?.content); return call('send',{to:c,text:'begin C'});
-      case 4: return call('gate_A');
+      case 0: return call('spawn_agent',{profile:'B',message:'begin B'});
+      case 1: b = String(tools[0]?.content); return call('spawn_agent',{profile:'C',message:'begin C'});
+      case 2: c = String(tools[1]?.content); return call('gate_A');
       default: mids++; return 'A-mid';
     }
   }, failure.reject);
   t.after(() => { model.close(); });
   const driver = piDriver({cwd:dir, agentDir:dir, sessionDir:dir, ...model, configure(actor) {
     const role = actor.profile ?? ''; const gate = barriers[roles.indexOf(role)]; assert.ok(gate);
-    return {prompt:`profile:${role}`, controls:role === 'A' ? ['spawn','send','stop'] : ['send'], tools:[defineTool({name:`gate_${role}`,label:'Gate',description:'Wait at test barrier',parameters:Type.Object({}),
+    return {prompt:`profile:${role}`, policy:{spawnProfiles:role === 'A' ? ['B','C'] : [],sendMessageTo:['parent','child'],stopChildren:role === 'A'}, tools:[defineTool({name:`gate_${role}`,label:'Gate',description:'Wait at test barrier',parameters:Type.Object({}),
       async execute() { pids.push(process.pid); gate.entered.resolve(undefined); await gate.release.promise;
         if (role === 'C') throw new Error('ordinary tool failure'); return {content:[{type:'text',text:'ok'}],details:{}}; },
     })]};
@@ -59,8 +57,8 @@ await test('three Pi sessions interleave tools; the next model payload consumes 
     current:() => ({workspace:dir,pi:'J',file,leaf:null}), receive(m) { received.push(m); done.resolve(undefined); }, onError:failure.reject,
     async open(...params) { const instance = await driver(...params);
       return {...instance, async submit(m) { await instance.submit(m);
-        if (m.text === 'B-result') submitted[0]?.resolve(undefined);
-        if (m.text === 'C-result') submitted[1]?.resolve(undefined);
+        if (m.from === b) submitted[0]?.resolve(undefined);
+        if (m.from === c) submitted[1]?.resolve(undefined);
       }}; },
   });
   t.after(async () => { for (const g of barriers) g.release.resolve(undefined); await engine.close(); });
@@ -72,7 +70,7 @@ await test('three Pi sessions interleave tools; the next model payload consumes 
     barriers[1]?.release.resolve(undefined); await submitted[0]?.promise;
     barriers[2]?.release.resolve(undefined); await submitted[1]?.promise;
     barriers[0]?.release.resolve(undefined); await done.promise;
-    assert.deepEqual(pids,[process.pid,process.pid,process.pid]); assert.equal(finalCalls,1); assert.equal(mids,1);
+    assert.deepEqual(pids,[process.pid,process.pid,process.pid]); assert.equal(finalCalls,1); assert.equal(mids,0);
     assert.deepEqual(received.map(m => [m.from,m.text]),[[a,'A-final']]);
     const {messages,sessions} = engine.snapshot();
     assert.equal(sessions.find(s => s.id === b)?.parent,a);

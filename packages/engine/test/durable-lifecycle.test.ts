@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { SessionManager } from '@earendil-works/pi-coding-agent';
-import { openEngine } from '@dokana/engine';
+import { agentMessage, openEngine } from '@dokana/engine';
 import type { OpenInstance } from '@dokana/engine';
 
 await test('release window serializes concurrent wakes; stop fences old tools, queued mail and descendants', async () => {
@@ -20,7 +20,7 @@ await test('release window serializes concurrent wakes; stop fences old tools, q
       const sm = SessionManager.open(history,workspace,workspace);
       return Promise.resolve({history,position:() => ({workspace,file:history,pi:sm.getSessionId(),leaf:sm.getLeafId()}),idle:() => generation === 1,
         async submit(m) {
-          inputs.push(m.text); sm.appendMessage({role:'user',content:JSON.stringify(m),timestamp:Date.now()}); events.observed(m.id);
+          inputs.push(m.text); const mail = agentMessage(m); sm.appendCustomMessageEntry('dokana',mail.content,true,mail.details); events.observed(m.id);
           if (generation === 1) {
             grandchild = ctl.spawn(); await ctl.send('J','explicit'); events.settled('conclusion'); events.idle();
           } else if (m.text === 'third') ready.resolve(undefined);

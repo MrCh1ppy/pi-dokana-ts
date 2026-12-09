@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createEngine } from '@dokana/engine';
+import { createEngine } from './volatile.js';
 import type { OpenInstance } from '@dokana/engine';
 
 await test('settled can deliver immediately; retired and stopped instances lose all authority', async () => {

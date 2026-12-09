@@ -66,7 +66,7 @@ export function openEngine(options: EngineOptions) {
     if (!a) throw new Error('Missing recipient');
     if ((m.attemptPi && a.pi !== m.attemptPi) || (m.attemptFile && a.history !== m.attemptFile)) throw new Error('Attempt history identity changed');
     const leaf = m.to === scope.root ? rootPosition().leaf : slots.get(m.to)?.instance?.position?.().leaf;
-    return branch(a, leaf)?.evidence(m, m.anchor, m.to === scope.root) ?? 'no JSONL';
+    return branch(a, leaf)?.evidence(m, m.anchor) ?? 'no JSONL';
   }
   function diagnose(m: Letter) {
     try { return evidence(m); } catch (err) { return err instanceof Error ? err.message : 'Unreadable history'; }
@@ -89,10 +89,18 @@ export function openEngine(options: EngineOptions) {
       return self;
     }
     return {
-      spawn(profile) {
+      spawn(profile, message) {
         authorize();
         const child = randomUUID();
-        db.prepare('INSERT INTO sessions(id,parent,profile,createdDuring) VALUES(?,?,?,?)').run(child, id, profile ?? null, slot?.seen.values().next().value ?? null);
+        const trigger = slot?.seen.values().next().value ?? null;
+        journal.tx(() => {
+          db.prepare('INSERT INTO sessions(id,parent,profile,createdDuring) VALUES(?,?,?,?)').run(child, id, profile ?? null, trigger);
+          if (message !== undefined) {
+            if (!message.trim()) throw new Error('Empty message');
+            journal.insert(id,child,message,'send',trigger);
+          }
+        });
+        if (message !== undefined) wake(child);
         notify(); return child;
       },
       send: async (to, text) => {

@@ -5,8 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager } from '@earendil-works/pi-coding-agent';
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
-import { openEngine, piDriver } from '@dokana/engine';
-import type { Delivery } from '@dokana/engine';
+import { agentMessage, openEngine, piDriver, readDelivery } from '@dokana/engine';
 import { localModel } from './model.js';
 
 await test('host pi.sendMessage during agent_settled is not completion; custom history and the next settlement are', async t => {
@@ -19,14 +18,14 @@ await test('host pi.sendMessage during agent_settled is not completion; custom h
     return 'host answer';
   },fault.reject);
   t.after(() => { model.close(); });
-  const manager = SessionManager.create(cwd,cwd), settingsManager = SettingsManager.inMemory({followUpMode:'all'});
+  const manager = SessionManager.create(cwd,cwd), settingsManager = SettingsManager.inMemory({steeringMode:'all'});
   let api: ExtensionAPI | undefined, child = '', settlements = 0;
   const loader = new DefaultResourceLoader({cwd,agentDir:cwd,settingsManager,noExtensions:true,noContextFiles:true,
     extensionFactories:[pi => {
       api = pi;
       pi.on('message_start', e => {
         if (e.message.role === 'custom' && e.message.customType === 'dokana') {
-          assert.ok(typeof e.message.content === 'string'); engine.rootObserved(JSON.parse(e.message.content) as Delivery);
+          const m = readDelivery(e.message); assert.ok(m); engine.rootObserved(m);
         }
       });
       pi.on('agent_settled',async e => {
@@ -49,7 +48,7 @@ await test('host pi.sendMessage during agent_settled is not completion; custom h
     current:() => ({file,pi,workspace:cwd,leaf:manager.getLeafId(),idle:session.isIdle}), open:piDriver({cwd,agentDir:cwd,sessionDir:cwd,...model}),
     receive(m) {
       assert.ok(api);
-      api.sendMessage({customType:'dokana',display:true,content:JSON.stringify(m)},{triggerTurn:true,deliverAs:'followUp'});
+      api.sendMessage(agentMessage(m),{triggerTurn:true,deliverAs:'steer'});
       submitted.resolve(undefined);
     }, onError:fault.reject });
   t.after(async () => { await engine.close(); });

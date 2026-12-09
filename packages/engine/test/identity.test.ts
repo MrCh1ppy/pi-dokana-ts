@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { SessionManager } from '@earendil-works/pi-coding-agent';
-import { openEngine } from '@dokana/engine';
+import { agentMessage, openEngine } from '@dokana/engine';
 import type { Delivery } from '@dokana/engine';
 
 function fixture() {
@@ -47,8 +47,8 @@ for (const kind of ['active branch','sibling branch','conflicting ID','wrong mes
         submit:() => controls.send(a.parent,'progress'), close:() => Promise.resolve()})};
     const engine = openEngine(options), child = engine.controls.spawn();
     await engine.controls.send(child,'begin'); const m = await sent.promise;
-    if (kind === 'wrong message kind') f.manager.appendMessage({role:'user',content:JSON.stringify(m),timestamp:Date.now()});
-    else f.manager.appendCustomMessageEntry('dokana',JSON.stringify(kind === 'conflicting ID' ? {...m,text:'tampered'} : m),true);
+    const mail = agentMessage(kind === 'conflicting ID' ? {...m,text:'tampered'} : m);
+    f.manager.appendCustomMessageEntry(kind === 'wrong message kind' ? 'other' : 'dokana',mail.content,true,mail.details);
     if (kind === 'sibling branch') { f.manager.branch(f.identity.branch); f.manager.appendCustomEntry('sibling',{}); }
     await engine.close();
     const resumed = openEngine({...options,receive:() => assert.fail('replayed')});

@@ -5,8 +5,8 @@
   "engines": { "node": "24.22.3" },
   "workspaces": ["packages/engine", "packages/extension"],
   "scripts": {
-    "build": "tsc -b packages/engine packages/extension",
-    "typecheck": "tsc -b",
+    "build": "tsc -b packages/engine packages/extension && node scripts/copy-agent-assets.mts",
+    "typecheck": "tsc -b && node scripts/copy-agent-assets.mts",
     "lint": "eslint . --max-warnings 0",
     "check:boundaries": "node scripts/boundaries.mts",
     "test": "npm run typecheck && node scripts/test.mts",

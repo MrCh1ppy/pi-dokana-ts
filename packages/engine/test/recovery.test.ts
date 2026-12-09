@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import type { Letter } from '@dokana/engine';
+import { readDelivery } from '@dokana/engine';
 import { SessionManager } from '@earendil-works/pi-coding-agent';
 import { localModel } from './model.js';
 
@@ -51,8 +52,9 @@ for (const mode of ['clean','order','pending','nojson','queued','effect','commit
     if (mode === 'order') {
       assert.deepEqual(rows.map(x => x.state),['done','done','done','done']);
       const [initial] = rows; assert.ok(initial?.attemptFile);
-      const users = SessionManager.open(initial.attemptFile).getBranch().flatMap(e => e.type === 'message' && e.message.role === 'user' ? [e.message.content] : []);
-      assert.deepEqual(users.map(content => (JSON.parse(typeof content === 'string' ? content : content.filter(x => x.type === 'text').map(x => x.text).join('')) as {text:string}).text),['first','second','third']);
+      const users = SessionManager.open(initial.attemptFile).getBranch().flatMap(e => e.type === 'custom_message' ? [readDelivery(e)] : []);
+      assert.deepEqual(users.map(m => m?.id),rows.slice(0,3).map(m => m.id));
+      assert.deepEqual(users.map(m => m?.text),['first','second','third']);
       assert.deepEqual(rows.slice(0,3).map(m => m.resultId),Array<string|undefined>(3).fill(rows[3]?.id));
     } else if (['pending','clean','commit'].includes(mode)) {
       assert.deepEqual(rows.map(m => [m.kind,m.state]),[['send','done'],['result','done']]); assert.equal(count(),1);
