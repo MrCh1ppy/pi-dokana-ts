@@ -12,7 +12,7 @@ type Workspace = typeof packages[number];
 function violations(workspace: Workspace, filename: string, text: string): string[] {
   const base = resolve(root, 'packages', workspace);
   const from = resolve(base, filename);
-  const allowedDir = resolve(base, filename.startsWith('test/') ? 'test' : 'src');
+  const allowedDir = resolve(base, filename.startsWith('test/') ? 'test' : filename.startsWith('src/core/') ? 'src/core' : 'src');
   const source = ts.createSourceFile(from, text, ts.ScriptTarget.Latest, true);
   const errors: string[] = [];
 
@@ -22,7 +22,9 @@ function violations(workspace: Workspace, filename: string, text: string): strin
       if (/\.(?:js|mjs|cjs)$/u.test(specifier) && !/[%?#\\]/u.test(specifier)
         && path !== '..' && !path.startsWith(`..${sep}`) && !path.split(sep).includes('node_modules')) return;
     } else if ((specifier.startsWith('node:') && isBuiltin(specifier) && specifier !== 'node:module')
-      || specifier === `@dokana/${workspace}`
+      || (specifier === `@dokana/${workspace}` && !filename.startsWith('src/core/'))
+      || (workspace === 'engine' && (filename.startsWith('src/pi/') || filename.startsWith('test/'))
+        && ['@earendil-works/pi-coding-agent', 'typebox'].includes(specifier))
       || (workspace === 'extension' && (specifier === '@dokana/engine' || specifier === '@earendil-works/pi-coding-agent'))) {
       return;
     }
@@ -69,6 +71,7 @@ const rejected: [Workspace, string][] = [
 ];
 for (const [workspace, text] of rejected) assert.equal(violations(workspace, 'src/example.ts', text).length, 1, text);
 assert.deepEqual(violations('extension', 'src/example.ts', 'import "@dokana/engine"; import "./helpers.js";'), []);
+assert.equal(violations('engine', 'src/core/example.ts', 'import "../pi/driver.js";').length, 1);
 
 const errors = packages.flatMap(workspace => {
   const cwd = resolve(root, 'packages', workspace);
