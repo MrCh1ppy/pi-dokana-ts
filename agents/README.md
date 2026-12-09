@@ -38,8 +38,7 @@ engine's controls.
 
 ## Distribution
 
-Run `node scripts/copy-agent-assets.mts` after compiling the extension with
-`tsc -b`. The script copies this directory to `packages/extension/dist/agents/`;
-the extension's existing `files: ["dist"]` includes it in `npm pack`. Wire that
-command into the root build and before packaging on the integration branch. Do
-not keep a separate hand-maintained catalog under `packages/extension/`.
+The build and typecheck scripts run `node scripts/copy-agent-assets.mts` after
+compilation. The script copies this directory to `packages/extension/dist/agents/`;
+the extension's `files: ["dist"]` includes it in `npm pack`. Do not keep a
+separate hand-maintained catalog under `packages/extension/`.

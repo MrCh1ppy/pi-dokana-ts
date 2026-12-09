@@ -24,6 +24,9 @@ export default function dokana(pi: ExtensionAPI): void {
   }
   const assets = process.env['PI_DOKANA_ASSETS'];
   const config = process.env['PI_DOKANA_CONFIG'];
+  if ((assets && !isAbsolute(assets)) || (config && !isAbsolute(config))) {
+    throw new Error('Use absolute paths for trusted Dokana role configuration');
+  }
   const roles = loadRoleConfiguration({ ...(assets ? {assetsDir:pathToFileURL(assets)} : {}), ...(config ? {rootConfig:pathToFileURL(config)} : {}) });
   const state = process.env['PI_DOKANA_STATE_DIR'] ?? join(agentDir,'dokana');
   if (!isAbsolute(state)) throw new Error('PI_DOKANA_STATE_DIR must be absolute');
@@ -61,8 +64,13 @@ export default function dokana(pi: ExtensionAPI): void {
       const sm = ctx.sessionManager;
       const file = sm.getSessionFile();
       if (!file) throw new Error('Persistent Pi session required');
-      const settings = SettingsManager.create(workspace,agentDir,{projectTrusted:ctx.isProjectTrusted()});
-      if (settings.getSteeringMode() !== 'all') throw new Error('Set steeringMode: all in the dedicated settings.json and restart Pi');
+      function requireAll() {
+        const settings = SettingsManager.create(workspace,agentDir,{projectTrusted:ctx.isProjectTrusted()});
+        if (settings.getGlobalSettings().steeringMode !== 'all' || settings.getSteeringMode() !== 'all') {
+          throw new Error('Set steeringMode: all in the dedicated settings.json and restart Pi');
+        }
+      }
+      requireAll();
       mkdirSync(state,{recursive:true,mode:0o700});
       const root = sm.getSessionId();
       writer = new DatabaseSync(join(state,`${hash(workspace,file)}.writer`));
@@ -84,7 +92,11 @@ export default function dokana(pi: ExtensionAPI): void {
           return {prompt:role.prompt,model:resolveProfileModel(role,ctx.model,(p,id) => ctx.modelRegistry.find(p,id)),
             ...(role.thinking ? {thinkingLevel:role.thinking} : {}),builtinTools:role.tools,policy:role.capabilities};
         }, onEvent:(actor,type,name) => { if (binding === token) publish(type,{actor,name}); }}),
-        receive(m) { current(); pi.sendMessage(agentMessage(m),{triggerTurn:true,deliverAs:'steer'}); },
+        receive(m) {
+          current();
+          requireAll();
+          pi.sendMessage(agentMessage(m),{triggerTurn:true,deliverAs:'steer'});
+        },
         onError(error) { if (binding === token) ctx.ui.notify(error instanceof Error ? error.message : 'Dokana failed','error'); },
       });
       engine = instance;
