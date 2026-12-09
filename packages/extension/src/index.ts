@@ -53,9 +53,9 @@ export default function dokana(pi: ExtensionAPI): void {
 
   async function close() {
     approved = false; binding = undefined; run = undefined; finalText = false; calls.clear();
-    const old = engine, lock = writer;
-    engine = undefined; writer = undefined;
-    try { await old?.close(); } finally { lock?.close(); }
+    await engine?.close();
+    engine = undefined;
+    writer?.close(); writer = undefined;
   }
   async function bind(ctx: ExtensionContext, tree: boolean) {
     await close();

@@ -22,7 +22,7 @@ export function history(file: string, pi: string, workspace: string, leaf?: stri
     if (!e || active.has(id)) throw new Error('Invalid history branch');
     active.add(id); id = e.parentId;
   }
-  return { tip, active, evidence(m: Delivery, anchor: string | null) {
+  return { tip, active, linear: active.size === entries.length, evidence(m: Delivery, anchor: string | null) {
     if (anchor && !active.has(anchor)) return 'wrong branch';
     let match: string | undefined;
     for (const e of entries) {

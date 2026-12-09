@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, renameSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { SessionManager } from '@earendil-works/pi-coding-agent';
 import { agentMessage, openEngine } from '@dokana/engine';
-import type { Delivery } from '@dokana/engine';
+import type { Controls, Delivery } from '@dokana/engine';
 
 function fixture() {
   const workspace = mkdtempSync(join(tmpdir(),'identity-')), file = join(workspace,'root.jsonl');
@@ -31,11 +31,11 @@ await test('workspace, root, file, branch and schema fence both open and live ca
   // Reopen the v1 layout. A failed migration/identity check must not retain the writer.
   {
     using db = new DatabaseSync(f.database);
-    db.exec(`ALTER TABLE messages DROP COLUMN resultId; ALTER TABLE messages DROP COLUMN attemptPi;
+    db.exec(`ALTER TABLE messages DROP COLUMN acceptedLeaf; ALTER TABLE messages DROP COLUMN resultId; ALTER TABLE messages DROP COLUMN attemptPi;
       ALTER TABLE messages DROP COLUMN attemptFile; ALTER TABLE sessions DROP COLUMN createdDuring; PRAGMA user_version=1`);
   }
   const migrated = openEngine(options); assert.equal(migrated.snapshot().sessions.length,1); await migrated.close();
-  { using db = new DatabaseSync(f.database); assert.equal(db.prepare('PRAGMA user_version').get()?.['user_version'],2); db.exec('PRAGMA user_version=99'); }
+  { using db = new DatabaseSync(f.database); assert.equal(db.prepare('PRAGMA user_version').get()?.['user_version'],3); db.exec('PRAGMA user_version=99'); }
   assert.throws(() => openEngine(options),/Unsupported/u);
 });
 
@@ -61,3 +61,36 @@ for (const kind of ['active branch','sibling branch','conflicting ID','wrong mes
     } finally { await resumed.close(); }
   });
 }
+
+await test('root recovery keeps attempted and still-pending mail on the acceptance branch', async () => {
+  const f = fixture();
+  const leaf = f.manager.appendCustomEntry('original',{});
+  const shutdown = Promise.withResolvers<undefined>();
+  const options: Parameters<typeof openEngine>[0] = {...f, identity:{...f.identity,branch:null},
+    open: (a,controls) => Promise.resolve({history:join(f.workspace,a.id),position:() => ({workspace:f.workspace,file:join(f.workspace,a.id),pi:a.id,leaf:null}),idle:()=>false,
+      submit:() => controls.send(a.parent,'attempted'),close:()=>Promise.resolve()}),onError:err=>{throw err;},
+    receive() { void childControls.send(f.root,'pending'); void engine.close().then(()=>{shutdown.resolve(undefined);},shutdown.reject); }};
+  let childControls: Controls;
+  const engine = openEngine({...options,open(...args) {childControls=args[1]; return options.open(...args);}});
+  await engine.controls.send(engine.controls.spawn(),'begin'); await shutdown.promise;
+  f.manager.branch(f.identity.branch); f.manager.appendCustomEntry('sibling',{});
+  renameSync(f.file,f.file+'.backup');
+  const parked = Promise.withResolvers<undefined>();
+  let deliveries = 0;
+  const resumed = openEngine({...options,receive() {deliveries++;},onError:()=>{parked.resolve(undefined);}});
+  try {
+    const rootMail = resumed.snapshot().messages.filter(m=>m.to===f.root);
+    const [attempted,pending] = rootMail; assert.ok(attempted && pending);
+    assert.equal(attempted.anchor,leaf); assert.equal(pending.acceptedLeaf,leaf); assert.equal(pending.state,'pending');
+    assert.throws(()=>resumed.decide(attempted.id,'retry','check missing history'),/Unsafe retry/u);
+    renameSync(f.file+'.backup',f.file);
+    resumed.decide(attempted.id,'abandon','operator checked'); await parked.promise;
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(resumed.snapshot().messages.at(-1)?.state,'needs_review');
+    assert.throws(()=>resumed.decide(pending.id,'retry','not on original branch'),/Unsafe retry/u);
+    assert.equal(deliveries,0);
+    f.manager.branch(leaf); f.manager.appendCustomEntry('normal growth',{});
+    assert.ok(resumed.decide(pending.id,'retry','confirmed original branch')); await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(deliveries,1);
+  } finally {await resumed.close();}
+});

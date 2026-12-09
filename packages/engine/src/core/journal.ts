@@ -9,12 +9,13 @@ export interface Letter extends Delivery {
   seq: number; kind: 'send' | 'result'; trigger: string | null; retryOf: string | null;
   state: 'pending' | 'attempted' | 'context' | 'done' | 'needs_review' | 'abandoned';
   anchor: string | null; reason: string | null;
+  acceptedLeaf: string | null;
   attemptFile: string | null; attemptPi: string | null; resultId: string | null;
 }
 
 export class Journal {
   readonly db: DatabaseSync;
-  constructor(path: string, identity: Identity) {
+  constructor(path: string, identity: Identity, private readonly acceptedLeaf: (to: string) => string | null) {
     this.db = new DatabaseSync(path);
     try {
       // SQLite keeps the exclusive file lock across commits. The kernel drops it
@@ -33,14 +34,17 @@ export class Journal {
             CREATE INDEX inbox ON messages("to", state, seq); PRAGMA user_version=1`);
           this.db.prepare('INSERT INTO scope VALUES(?,?,?,?)').run(identity.workspace, identity.root, identity.file, identity.branch);
           this.db.prepare('INSERT INTO sessions(id,history,pi,cursor) VALUES(?,?,?,?)').run(identity.root, identity.file, identity.root, identity.branch);
-        } else if (version !== 1 && version !== 2) throw new Error('Unsupported engine database version');
+        } else if (version !== 1 && version !== 2 && version !== 3) throw new Error('Unsupported engine database version');
         if (!this.db.prepare('SELECT 1 FROM scope WHERE workspace=? AND root=? AND file=? AND branch IS ?')
           .get(identity.workspace, identity.root, identity.file, identity.branch)) throw new Error('Engine identity mismatch');
-        if (version !== 2) this.db.exec(`ALTER TABLE sessions ADD COLUMN createdDuring TEXT REFERENCES messages(id);
+        if (version === 0 || version === 1) this.db.exec(`ALTER TABLE sessions ADD COLUMN createdDuring TEXT REFERENCES messages(id);
           ALTER TABLE messages ADD COLUMN attemptFile TEXT; ALTER TABLE messages ADD COLUMN attemptPi TEXT;
           ALTER TABLE messages ADD COLUMN resultId TEXT REFERENCES messages(id);
           CREATE UNIQUE INDEX IF NOT EXISTS session_file ON sessions(history); CREATE UNIQUE INDEX IF NOT EXISTS pi_identity ON sessions(pi);
-          PRAGMA user_version=2`);
+           PRAGMA user_version=2`);
+        if (version !== 3) this.db.exec(`ALTER TABLE messages ADD COLUMN acceptedLeaf TEXT;
+          UPDATE messages SET acceptedLeaf=anchor WHERE "to"=(SELECT root FROM scope) AND attemptPi IS NOT NULL;
+          PRAGMA user_version=3`);
       });
     } catch (error) { this.db.close(); throw error; }
   }
@@ -65,8 +69,8 @@ export class Journal {
     (SELECT 1 FROM messages WHERE "to"=? AND state='needs_review') ORDER BY seq LIMIT 1`).get(id,id) as unknown as Letter | undefined; }
   insert(from: string, to: string, text: string, kind: Letter['kind'], trigger: string | null, retryOf: string | null = null) {
     const id = randomUUID();
-    this.db.prepare('INSERT INTO messages(id,"from","to",text,kind,trigger,retryOf) VALUES(?,?,?,?,?,?,?)')
-      .run(id, from, to, text, kind, trigger, retryOf);
+    this.db.prepare('INSERT INTO messages(id,"from","to",text,kind,trigger,retryOf,acceptedLeaf) VALUES(?,?,?,?,?,?,?,?)')
+      .run(id, from, to, text, kind, trigger, retryOf, this.acceptedLeaf(to));
     return id;
   }
   settle(actor: StoredActor, ids: readonly string[], body: string | undefined, cursor: string | null) {

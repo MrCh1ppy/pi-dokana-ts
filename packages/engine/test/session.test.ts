@@ -53,7 +53,7 @@ await test('J → A → B → A → J: tool-created child wakes disposed parent 
       } else if (users.length === 2) {
         assert.ok(users[0]?.includes('A-task') && users[1]?.includes('B-answer') && users[1].includes(b));
         assert.ok(body.messages.some(x => x.role === 'assistant' && x.content === 'A-first'));
-        text = 'A-second';
+        if (tools.length === 3) {name='stop_agent';args={target:b};} else text = 'A-second';
       } else if (tools.length === 0) {
         name = 'spawn_agent'; args = { profile:'B',message:'B-task' };
       } else if (tools.length === 1) {
@@ -114,7 +114,7 @@ await test('J → A → B → A → J: tool-created child wakes disposed parent 
   await done.promise;
   assert.deepEqual(replies, ['A-first', 'A-second']);
   assert.deepEqual(pids, [process.pid, process.pid, process.pid]);
-  assert.equal(requests.length, 7);
+  assert.equal(requests.length, 8);
   assert.equal(bCalls, 2);
   const {messages,sessions} = engine.snapshot();
   for (const id of [a,b]) {

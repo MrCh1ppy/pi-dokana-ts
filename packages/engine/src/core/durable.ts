@@ -24,7 +24,8 @@ export function openEngine(options: EngineOptions) {
     return pos;
   }
   rootPosition();
-  const journal = new Journal(options.database, scope);
+  // Empty string means the verified initial (empty) root; NULL means no proof.
+  const journal = new Journal(options.database, scope, to => to === scope.root ? rootPosition().leaf ?? '' : null);
   const { db } = journal;
   const actor = (id: string) => journal.actor(id);
   interface Slot { instance?: Instance; seen: Set<string> }
@@ -66,7 +67,17 @@ export function openEngine(options: EngineOptions) {
     if (!a) throw new Error('Missing recipient');
     if ((m.attemptPi && a.pi !== m.attemptPi) || (m.attemptFile && a.history !== m.attemptFile)) throw new Error('Attempt history identity changed');
     const leaf = m.to === scope.root ? rootPosition().leaf : slots.get(m.to)?.instance?.position?.().leaf;
-    return branch(a, leaf)?.evidence(m, m.anchor) ?? 'no JSONL';
+    const tree = branch(a, leaf);
+    if (m.to === scope.root) {
+      if (m.acceptedLeaf === null) return 'unknown acceptance branch';
+      for (const anchor of [m.acceptedLeaf, m.anchor]) {
+        if (anchor === null) continue;
+        if (anchor === '') {
+          if (tree ? !tree.linear : leaf !== null) return 'unproven initial branch';
+        } else if (tree ? !tree.active.has(anchor) : leaf !== anchor) return 'wrong or unproven root branch';
+      }
+    }
+    return tree?.evidence(m, m.anchor) ?? 'no JSONL';
   }
   function diagnose(m: Letter) {
     try { return evidence(m); } catch (err) { return err instanceof Error ? err.message : 'Unreadable history'; }
@@ -76,7 +87,11 @@ export function openEngine(options: EngineOptions) {
     const slot = slots.get(id);
     slots.delete(id); // Invalidate tools and callbacks before abort/dispose.
     if (!slot?.instance) return releasing.get(id);
-    const p = Promise.resolve().then(() => slot.instance?.close()).finally(() => { releasing.delete(id); notify(); });
+    return retire(id, slot.instance);
+  }
+  function retire(id: string, instance: Instance) {
+    // Retain a rejected fence until process exit: rejection does not prove disposal.
+    const p = Promise.resolve().then(() => instance.close()).then(() => { releasing.delete(id); notify(); });
     releasing.set(id, p);
     return p;
   }
@@ -113,17 +128,17 @@ export function openEngine(options: EngineOptions) {
       async stop(child) {
         authorize();
         if (actor(child)?.parent !== id) throw new Error('Not a direct child');
-        const ids = [child];
-        const all = journal.actors();
-        for (const parent of ids) ids.push(...all.filter(a => a.parent === parent).map(a => a.id));
         journal.tx(() => {
-          for (const key of ids) {
-            db.prepare('UPDATE sessions SET stopped=1 WHERE id=?').run(key);
-            db.prepare(`UPDATE messages SET state='abandoned',reason='Recipient stopped' WHERE "to"=? AND state NOT IN ('done','abandoned')`).run(key);
-          }
+          const descendants = db.prepare(`WITH RECURSIVE descendants(id,stopped) AS (
+            SELECT id,stopped FROM sessions WHERE parent=? UNION ALL
+            SELECT s.id,s.stopped FROM sessions s JOIN descendants d ON s.parent=d.id
+          ) SELECT id,stopped FROM descendants ORDER BY id`).all(child);
+          const live = descendants.filter(row => !row['stopped'] || releasing.has(String(row['id'])) || tasks.has(String(row['id'])));
+          if (live.length) throw new Error(`Stop descendants first: ${live.map(row => String(row['id'])).join(', ')}`);
+          db.prepare('UPDATE sessions SET stopped=1 WHERE id=?').run(child);
+          db.prepare(`UPDATE messages SET state='abandoned',reason='Recipient stopped' WHERE "to"=? AND state NOT IN ('done','abandoned')`).run(child);
         });
-        notify(); await Promise.all(ids.map(release).filter(p => p !== undefined));
-        await Promise.all(ids.map(key => tasks.get(key)).filter(p => p !== undefined));
+        notify(); await release(child); await tasks.get(child);
       },
     };
   }
@@ -144,7 +159,10 @@ export function openEngine(options: EngineOptions) {
   }
   async function drain(id: string) {
     while (active()) {
-      await releasing.get(id);
+      try { await releasing.get(id); } catch (error) {
+        if (!closed) for (const m of inbox(id).filter(x => x.state === 'pending')) review(m.id, 'Previous instance close failed; restart process');
+        throw error;
+      }
       if (closed) return;
       const m = next(id), a = actor(id);
       if (!m || !a || a.stopped) return;
@@ -175,7 +193,7 @@ export function openEngine(options: EngineOptions) {
               void afterAdmission().catch((err: unknown) => { options.onError(err); });
             }, error(err) { if (valid()) options.onError(err); },
           });
-          if (!valid()) { await instance.close(); return; }
+          if (!valid()) { await retire(id, instance); return; }
           fresh.instance = instance; slot = fresh;
           const pos = instance.position?.();
           if (!pos || realpathSync(pos.workspace) !== scope.workspace || pos.file !== instance.history || (a.pi && a.pi !== pos.pi) || (a.history && a.history !== pos.file)) throw new Error('Driver identity mismatch');
@@ -261,7 +279,13 @@ export function openEngine(options: EngineOptions) {
       if (!closing) {
         closed = true; listeners.clear();
         closing = Promise.allSettled([...tasks.values(), ...releasing.values(), ...Array.from(slots.keys(), release)]).then(results => {
-          db.close(); const failed = results.find(r => r.status === 'rejected'); if (failed) throw failed.reason;
+          const failed = results.find(r => r.status === 'rejected');
+          if (failed) {
+            // Do not let GC release the writer lock while a failed driver might still run.
+            process.once('exit', () => { db.close(); });
+            throw failed.reason;
+          }
+          db.close();
         });
       }
       return closing;
