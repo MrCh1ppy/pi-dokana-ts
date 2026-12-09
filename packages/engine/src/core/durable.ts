@@ -1,0 +1,250 @@
+import { randomUUID } from 'node:crypto';
+import { realpathSync } from 'node:fs';
+import { resolve } from 'node:path';
+import type { Controls, Delivery, Instance, OpenInstance } from './engine.js';
+import { history } from './history.js';
+import type { Position } from './history.js';
+import { Journal } from './journal.js';
+import type { Identity, Letter, StoredActor } from './journal.js';
+
+interface Options {
+  database: string; identity: Identity; open: OpenInstance;
+  /** Read the current host session, not a captured session ID. */
+  current(): Position & { workspace: string };
+  /** Enqueue a `dokana` custom message with JSON.stringify(message) as content. */
+  receive(message: Delivery): void;
+  onError(error: unknown): void;
+}
+
+export function openEngine(options: Options) {
+  const scope = { ...options.identity, workspace: realpathSync(options.identity.workspace), file: resolve(options.identity.file) };
+  function rootPosition() {
+    const pos = options.current();
+    if (pos.pi !== scope.root || resolve(pos.file) !== scope.file || realpathSync(pos.workspace) !== scope.workspace) throw new Error('Host identity changed');
+    return pos;
+  }
+  rootPosition();
+  const journal = new Journal(options.database, scope);
+  const { db } = journal;
+  const actor = (id: string) => journal.actors().find(a => a.id === id);
+  interface Slot { instance?: Instance; seen: Set<string> }
+  const slots = new Map<string, Slot>();
+  const releasing = new Map<string, Promise<void>>();
+  const tasks = new Map<string, Promise<void>>();
+  const listeners = new Set<() => void>();
+  let closed = false, notified = false, closing: Promise<void> | undefined;
+  const active = () => !closed;
+  function notify() {
+    if (notified) return;
+    notified = true;
+    queueMicrotask(() => {
+      notified = false;
+      for (const fn of listeners) { try { fn(); } catch (error) { options.onError(error); } }
+    });
+  }
+  function branch(a: StoredActor, leaf?: string | null) {
+    if (!a.pi || !a.history) return undefined;
+    const tree = history(a.history, a.pi, scope.workspace, leaf);
+    if (a.cursor && !tree?.active.has(a.cursor)) throw new Error('Saved branch not active');
+    return tree;
+  }
+  function host() {
+    if (closed) throw new Error('Engine closed');
+    const p = rootPosition();
+    const a = actor(scope.root);
+    if (!a) throw new Error('Missing root');
+    // New sessions may not have a JSONL until their first assistant message.
+    // A non-null saved anchor must always be provable, even before first delivery.
+    branch(a, p.leaf);
+  }
+  function review(id: string, reason: string) {
+    db.prepare("UPDATE messages SET state='needs_review',reason=? WHERE id=? AND state IN ('pending','attempted','context')").run(reason, id);
+    notify();
+  }
+  function evidence(m: Letter) {
+    const a = actor(m.to);
+    if (!a) throw new Error('Missing recipient');
+    const leaf = m.to === scope.root ? rootPosition().leaf : slots.get(m.to)?.instance?.position?.().leaf;
+    return branch(a, leaf)?.evidence(m, m.anchor) ?? 'no JSONL';
+  }
+  function diagnose(m: Letter) {
+    try { return evidence(m); } catch (err) { return err instanceof Error ? err.message : 'Unreadable history'; }
+  }
+  const inbox = (id: string) => journal.letters().filter(m => m.to === id);
+  function release(id: string) {
+    const slot = slots.get(id);
+    slots.delete(id); // Invalidate tools and callbacks before abort/dispose.
+    if (!slot?.instance) return releasing.get(id);
+    const p = Promise.resolve().then(() => slot.instance?.close()).finally(() => { releasing.delete(id); });
+    releasing.set(id, p);
+    return p;
+  }
+  function controls(id: string, slot?: Slot): Controls {
+    function authorize() {
+      host();
+      if (slot && slots.get(id) !== slot) throw new Error('Expired instance');
+      const self = actor(id);
+      if (!self || self.stopped) throw new Error('Session stopped');
+      return self;
+    }
+    return {
+      spawn(profile) {
+        authorize();
+        const child = randomUUID();
+        db.prepare('INSERT INTO sessions(id,parent,profile) VALUES(?,?,?)').run(child, id, profile ?? null);
+        notify(); return child;
+      },
+      send: async (to, text) => {
+          const self = authorize(), target = actor(to);
+          if (!target || target.stopped || !(self.parent === to || target.parent === id)) throw new Error('Not a live parent or direct child');
+          if (!text.trim()) throw new Error('Empty message');
+          journal.insert(id, to, text, 'send', slot?.seen.values().next().value ?? null);
+          notify(); wake(to); await Promise.resolve();
+      },
+      async stop(child) {
+        authorize();
+        if (actor(child)?.parent !== id) throw new Error('Not a direct child');
+        const ids = [child];
+        const all = journal.actors();
+        for (const parent of ids) ids.push(...all.filter(a => a.parent === parent).map(a => a.id));
+        journal.tx(() => {
+          for (const key of ids) {
+            db.prepare('UPDATE sessions SET stopped=1 WHERE id=?').run(key);
+            db.prepare(`UPDATE messages SET state='abandoned',reason='Recipient stopped' WHERE "to"=? AND state NOT IN ('done','abandoned')`).run(key);
+          }
+        });
+        notify(); await Promise.all(ids.map(release).filter(p => p !== undefined));
+        await Promise.all(ids.map(key => tasks.get(key)).filter(p => p !== undefined));
+      },
+    };
+  }
+  function next(id: string) {
+    const messages = inbox(id);
+    return messages.some(m => m.state === 'needs_review') ? undefined : messages.find(m => m.state === 'pending');
+  }
+  function settle(a: StoredActor, slot: Slot, body: string | undefined) {
+    if (closed || slots.get(a.id) !== slot) return;
+    const ids = [...slot.seen]; slot.seen.clear();
+    try {
+      host();
+      const pos = slot.instance?.position?.();
+      if (!pos) throw new Error('Missing Pi position');
+      for (const m of inbox(a.id).filter(m => ids.includes(m.id))) {
+        if (evidence(m) !== 'written to context') throw new Error('Settlement lacks matching history');
+      }
+      journal.settle(a, ids, body, pos.leaf);
+      notify(); if (body && a.parent) wake(a.parent);
+    } catch (error) { for (const id of ids) review(id, 'Settlement not proven'); options.onError(error); }
+  }
+  async function drain(id: string) {
+    while (active()) {
+      await releasing.get(id);
+      if (closed) return;
+      const m = next(id), a = actor(id);
+      if (!m || !a || a.stopped) return;
+      try {
+        host();
+        const prior = evidence(m);
+        if (prior !== 'not in history' && prior !== 'no JSONL') throw new Error(prior);
+        let slot = slots.get(id);
+        if (id !== scope.root && !slot) {
+          const fresh: Slot = { seen: new Set() }; slots.set(id, fresh);
+          const valid = () => !closed && slots.get(id) === fresh;
+          const instance = await options.open(a, controls(id, fresh), {
+            observed(key) {
+              if (valid() && db.prepare(`UPDATE messages SET state='context' WHERE id=? AND "to"=? AND state='attempted'`).run(key, id).changes) {
+                fresh.seen.add(key); notify();
+              }
+            }, settled(body) { settle(a, fresh, body); },
+            idle() {
+              // Run after admission. A new delivery that beat disposal either
+              // owns the busy instance or waits for its close, never both.
+              void Promise.resolve(tasks.get(id)).then(async () => {
+                if (valid() && fresh.instance?.idle() && !next(id)) await release(id);
+              }).catch((err: unknown) => { options.onError(err); });
+            }, error(err) { if (valid()) options.onError(err); },
+          });
+          if (!valid()) { await instance.close(); return; }
+          fresh.instance = instance; slot = fresh;
+          const pos = instance.position?.();
+          if (!pos || (a.pi && a.pi !== pos.pi) || (a.history && a.history !== pos.file)) throw new Error('Driver identity mismatch');
+          db.prepare('UPDATE sessions SET history=?, pi=? WHERE id=?').run(pos.file, pos.pi, id);
+        }
+        host();
+        const pos = id === scope.root ? rootPosition() : slot?.instance?.position?.();
+        if (!pos) throw new Error('Missing Pi position');
+        db.prepare("UPDATE messages SET state='attempted',anchor=? WHERE id=?").run(pos.leaf, m.id);
+        notify();
+        const envelope = {id: m.id, from: m.from, to: id, text: m.text};
+        if (id === scope.root) options.receive(envelope);
+        else await slot?.instance?.submit(envelope);
+      } catch (err) {
+        if (active()) {
+          review(m.id, `${err instanceof Error ? err.name + ': ' + err.message : 'Delivery failed'}; ${diagnose(m)}`);
+          for (const other of inbox(id).filter(x => x.state === 'attempted' || x.state === 'context')) review(other.id, 'Instance interrupted');
+          await release(id); options.onError(err);
+        }
+        return;
+      }
+    }
+  }
+  function wake(id: string) {
+    if (closed || tasks.has(id)) return;
+    const task = Promise.resolve().then(() => drain(id)).finally(() => {
+      tasks.delete(id);
+      if (!closed && next(id)) wake(id);
+    });
+    tasks.set(id, task); void task.catch((err: unknown) => { options.onError(err); });
+  }
+  try {
+    host();
+    for (const m of journal.letters()) {
+      if (m.state === 'attempted' || m.state === 'context') review(m.id, `Interrupted; ${diagnose(m)}; completion unknown`);
+    }
+    for (const a of journal.actors()) if (next(a.id)) wake(a.id);
+  } catch (err) { db.close(); throw err; }
+
+  return { controls: controls(scope.root),
+    snapshot() { host(); return { sessions: journal.actors(), messages: journal.letters() }; },
+    subscribe(fn: () => void) { host(); listeners.add(fn); return () => { listeners.delete(fn); }; },
+    rootObserved(message: Delivery) {
+      host();
+      db.prepare(`UPDATE messages SET state='context' WHERE state='attempted' AND "to"=? AND id=? AND "from"=? AND text=?`)
+        .run(scope.root, message.id, message.from, message.text);
+      notify();
+    },
+    rootSettled(success: boolean) {
+      host(); const a = actor(scope.root);
+      if (!a) throw new Error('Missing root');
+      const ids: string[] = [];
+      for (const m of inbox(a.id).filter(x => x.state === 'context')) {
+        if (evidence(m) === 'written to context') {
+          ids.push(m.id);
+        } else review(m.id, `Unproven root settlement; ${diagnose(m)}`);
+      }
+      journal.settle(a, ids, success ? 'root settled' : undefined, rootPosition().leaf); notify();
+    },
+    decide(id: string, choice: 'retry' | 'abandon', reason: string) {
+      host(); if (!reason.trim()) throw new Error('Decision reason required');
+      const m = journal.letters().find(x => x.id === id);
+      if (m?.state !== 'needs_review') throw new Error('Message is not awaiting review');
+      if (slots.has(m.to) || tasks.has(m.to) || releasing.has(m.to)) throw new Error('Recipient is busy');
+      const proof = diagnose(m);
+      if (choice === 'retry' && (actor(m.to)?.stopped || !['no JSONL','not in history','written to context'].includes(proof))) throw new Error(`Unsafe retry: ${proof}`);
+      const replacement = journal.tx(() => {
+        db.prepare("UPDATE messages SET state='abandoned',reason=? WHERE id=?").run(`${m.reason ?? ''}; ${choice}: ${reason}; ${proof}`, id);
+        return choice === 'retry' ? journal.insert(m.from, m.to, m.text, m.kind, m.trigger, id) : undefined;
+      });
+      notify(); wake(m.to); return replacement;
+    },
+    close() {
+      if (!closing) {
+        closed = true; listeners.clear();
+        closing = Promise.allSettled([...tasks.values(), ...releasing.values(), ...Array.from(slots.keys(), release)]).then(results => {
+          db.close(); const failed = results.find(r => r.status === 'rejected'); if (failed) throw failed.reason;
+        });
+      }
+      return closing;
+    },
+  };
+}
