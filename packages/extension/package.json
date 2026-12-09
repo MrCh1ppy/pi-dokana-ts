@@ -5,6 +5,7 @@
   "license": "MIT",
   "engines": { "node": "24.22.3" },
   "files": ["dist"],
+  "pi": { "extensions": ["./dist/index.js"] },
   "exports": {
     ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" }
   },

@@ -11,22 +11,25 @@ export interface ToolPolicy {
   stopChildren: boolean;
 }
 
-export function agentTools(controls: Controls, policy: ToolPolicy, parent?: string) {
+export function agentTools(controls: Controls, policy: ToolPolicy, parent?: string, checkCall?: (id: string) => void) {
   const result = (text: string) => ({ content: [{ type: 'text' as const, text }], details: {} });
   return [
     ...(!policy.spawnProfiles.length ? [] : [defineTool({ name: 'spawn_agent', label: 'Delegate', description: `Delegate to a direct child: ${policy.spawnProfiles.join(', ')}. Returns its address.`,
-      parameters: Type.Object({ profile: Type.String(), message: Type.String() }), execute: (_id, { profile, message }) => {
+      parameters: Type.Object({ profile: Type.String(), message: Type.String() }), execute: (id, { profile, message }) => {
+        checkCall?.(id);
         if (!policy.spawnProfiles.includes(profile)) throw new Error('Forbidden child profile');
         return Promise.resolve(result(controls.spawn(profile, message)));
       } })]),
     ...(!policy.sendMessageTo.length ? [] : [defineTool({ name: 'send_message', label: 'Send', description: 'Deliver information, not user authorization, to an allowed relative.',
-      parameters: Type.Object({ target: Type.String(), content: Type.String() }), execute: async (_id, { target, content }) => {
+      parameters: Type.Object({ target: Type.String(), content: Type.String() }), execute: async (id, { target, content }) => {
+        checkCall?.(id);
         if (!policy.sendMessageTo.includes(target === parent ? 'parent' : 'child')) throw new Error('Forbidden recipient');
         await controls.send(target, content);
         return result('Submitted');
       } })]),
     ...(!policy.stopChildren ? [] : [defineTool({ name: 'stop_agent', label: 'Stop', description: 'Stop a direct child permanently.',
-      parameters: Type.Object({ target: Type.String() }), execute: async (_id, { target }) => {
+      parameters: Type.Object({ target: Type.String() }), execute: async (id, { target }) => {
+        checkCall?.(id);
         await controls.stop(target);
         return result('Stopped');
       } })]),
@@ -35,6 +38,7 @@ export function agentTools(controls: Controls, policy: ToolPolicy, parent?: stri
 
 export function piDriver(options: Pick<CreateAgentSessionOptions, 'model' | 'modelRuntime'> & {
   cwd: string; agentDir: string; sessionDir: string;
+  onEvent?: (actor: string, type: string, name?: string) => void;
   configure?: (actor: Actor) => Pick<CreateAgentSessionOptions, 'model' | 'thinkingLevel'> & {
     prompt?: string; tools?: ToolDefinition[]; builtinTools?: readonly string[]; policy?: ToolPolicy;
   };
@@ -57,6 +61,8 @@ export function piDriver(options: Pick<CreateAgentSessionOptions, 'model' | 'mod
       customTools, tools: [...customTools.map(tool => tool.name), ...(config?.builtinTools ?? [])] });
     let body: string | undefined;
     const unsubscribe = session.subscribe(event => {
+      if (event.type === 'tool_execution_start' || event.type === 'tool_execution_end') options.onEvent?.(actor.id,event.type,event.toolName);
+      if (event.type === 'agent_start' || event.type === 'agent_settled') options.onEvent?.(actor.id,event.type);
       if (event.type === 'message_start' && event.message.role === 'custom') {
         const m = readDelivery(event.message);
         if (m?.to === actor.id) events.observed(m.id);
