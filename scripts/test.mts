@@ -16,7 +16,9 @@ try {
   const tests = globSync('packages/*/test/**/*.test.ts', { cwd: root }).sort()
     .map(path => join(root, path.replace(/^(packages\/[^/]+)\/test\/(.+)\.ts$/u, '$1/.test-dist/$2.js')));
   if (tests.length === 0) throw new Error('No workspace tests found');
-  execFileSync(process.execPath, ['--test', '--test-timeout=30000', ...tests], {
+  for (const [group,files] of Object.entries({unit:tests.filter(f=>f.endsWith('.unit.test.js')),integration:tests.filter(f=>!f.endsWith('.unit.test.js'))})) {
+  console.log(`\nNode test runner: ${group}`);
+  execFileSync(process.execPath, ['--test', '--test-timeout=30000', ...files], {
     cwd: sandbox,
     stdio: 'inherit',
     env: {
@@ -32,6 +34,7 @@ try {
       PI_OFFLINE: '1',
     },
   });
+  }
 } finally {
   rmSync(sandbox, { recursive: true, force: true });
 }

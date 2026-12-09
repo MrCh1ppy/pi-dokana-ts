@@ -10,6 +10,7 @@ import shutil
 import sqlite3
 import struct
 import subprocess
+import sys
 import tempfile
 import termios
 import threading
@@ -71,18 +72,25 @@ class Model(http.server.BaseHTTPRequestHandler):
 
 
 class Terminal:
-    def __init__(self, cmd, cwd, env):
+    def __init__(self, cmd, cwd, env, server):
+        self.server = server
         self.fd, slave = pty.openpty()
         fcntl.ioctl(slave,termios.TIOCSWINSZ,struct.pack('HHHH',45,160,0,0))
         self.process = subprocess.Popen(cmd,cwd=cwd,env=env,stdin=slave,stdout=slave,stderr=slave,start_new_session=True)
         os.close(slave)
         self.output = b''
 
+    def readable(self, fds, timeout):
+        ready = select.select([*fds,self.server.errors],[],[],timeout)[0]
+        if self.server.errors in ready:
+            raise self.server.error
+        return ready
+
     def expect(self, token):
         end = time.monotonic()+25
         while token.encode() not in self.output:
             timeout = end-time.monotonic()
-            if timeout <= 0 or not select.select([self.fd],[],[],timeout)[0]:
+            if timeout <= 0 or not self.readable([self.fd],timeout):
                 raise AssertionError((token,self.output[-5000:]))
             self.output += os.read(self.fd,65536)
         self.output = self.output.split(token.encode(),1)[1]
@@ -93,7 +101,7 @@ class Terminal:
     def bound(self, pipe):
         end = time.monotonic()+15
         while time.monotonic() < end:
-            readable = select.select([pipe,self.fd],[],[],max(0,end-time.monotonic()))[0]
+            readable = self.readable([pipe,self.fd],max(0,end-time.monotonic()))
             if pipe in readable:
                 return json.loads(os.read(pipe,4096))['data']
             if self.fd in readable:
@@ -102,6 +110,9 @@ class Terminal:
 
     def close(self):
         try:
+            if sys.exc_info()[1] is not None:
+                # Do not mask the original failure with a second /quit timeout.
+                return
             self.enter('/quit')
             end = time.monotonic()+10
             while self.process.poll() is None and time.monotonic()<end:
@@ -117,12 +128,19 @@ class Terminal:
             os.close(self.fd)
 
 
+class ModelServer(http.server.ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        self.error = sys.exc_info()[1]
+        os.write(self.signal,b'!')
+
+
 def main(base):
     app, cwd, agent, home = (base/name for name in ('app','workspace','agent','home'))
     for directory in (app,cwd,agent,home):
         directory.mkdir()
     env = {'HOME':str(home),'PATH':os.environ['PATH'],'TERM':'xterm-256color','LANG':'C.UTF-8','PI_OFFLINE':'1',
            'PI_CODING_AGENT_DIR':str(agent),'PI_DOKANA_AGENT_DIR':str(agent),'PI_DOKANA_STATE_DIR':str(base/'state')}
+    print('Pack production workspaces and install both artifacts with stock Pi',flush=True)
     for workspace in ('engine','extension'):
         subprocess.run(['npm','pack','--silent','--workspace','@dokana/'+workspace,'--pack-destination',str(app)],env=env,cwd=ROOT,check=True)
     (app/'package.json').write_text('{"private":true,"type":"module"}')
@@ -134,7 +152,8 @@ def main(base):
     subprocess.run(['npm','ls','@earendil-works/pi-coding-agent'],env=env,cwd=app,check=True)
     extension = app/'node_modules/@dokana/extension'
     assert (extension/'dist/agents/catalog.json').is_file() and not extension.is_symlink()
-    server = http.server.ThreadingHTTPServer(('127.0.0.1',0),Model)
+    server = ModelServer(('127.0.0.1',0),Model)
+    server.errors,server.signal = os.pipe()
     threading.Thread(target=server.serve_forever,daemon=True).start()
     (agent/'models.json').write_text(json.dumps({'providers':{'local':{'api':'openai-completions','apiKey':'fixture','baseUrl':f'http://127.0.0.1:{server.server_port}/v1','models':[{'id':'fixture'}]}}}))
     (cwd/'evidence.txt').write_text('loopback fixture')
@@ -149,7 +168,8 @@ def main(base):
     for phase in ('default','delegate','resume'):
         if phase != 'default': settings['steeringMode'] = 'all'
         (agent/'settings.json').write_text(json.dumps(settings))
-        term = Terminal(cmd,cwd,env)
+        print('Starting PTY phase:',phase,flush=True)
+        term = Terminal(cmd,cwd,env,server)
         try:
             if phase == 'default':
                 term.expect('Set steeringMode: all')
@@ -159,7 +179,7 @@ def main(base):
                 term.expect('Dokana ready' if phase == 'delegate' else 'HANDOFF-COMPLETE')
                 if phase == 'delegate':
                     original = initial['root']
-                    contender = Terminal(cmd,cwd,env)
+                    contender = Terminal(cmd,cwd,env,server)
                     try:
                         contender.expect('database is locked')
                     finally:
@@ -206,6 +226,8 @@ def main(base):
                 assert not sessions
     print('Root JSONL: one displayed Alfred conclusion; resumed same file. No provider credentials used.')
     server.shutdown()
+    os.close(server.errors)
+    os.close(server.signal)
     os.close(pipe)
 
 

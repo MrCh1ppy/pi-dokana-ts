@@ -32,6 +32,7 @@ export default function dokana(pi: ExtensionAPI): void {
   if (!isAbsolute(state)) throw new Error('PI_DOKANA_STATE_DIR must be absolute');
   let engine: ReturnType<typeof openEngine> | undefined;
   let writer: DatabaseSync | undefined;
+  const closeWriter = () => {writer?.close(); writer=undefined;};
   let approved = false, finalText = false, diagnostic = 'not bound';
   let binding: symbol | undefined;
   let run: symbol | undefined;
@@ -55,7 +56,8 @@ export default function dokana(pi: ExtensionAPI): void {
     approved = false; binding = undefined; run = undefined; finalText = false; calls.clear();
     await engine?.close();
     engine = undefined;
-    writer?.close(); writer = undefined;
+    process.off('exit',closeWriter);
+    closeWriter();
   }
   async function bind(ctx: ExtensionContext, tree: boolean) {
     await close();
@@ -75,6 +77,7 @@ export default function dokana(pi: ExtensionAPI): void {
       const root = sm.getSessionId();
       writer = new DatabaseSync(join(state,`${hash(workspace,file)}.writer`));
       writer.exec('BEGIN EXCLUSIVE');
+      process.once('exit',closeWriter);
       const anchorType = 'dokana.branch';
       if (tree && sm.getEntries().some(e => e.parentId === sm.getLeafId())) pi.appendEntry(anchorType,root);
       const branch = sm.getBranch().findLast(e => e.type === 'custom' && e.customType === anchorType && e.data === root)?.id ?? null;

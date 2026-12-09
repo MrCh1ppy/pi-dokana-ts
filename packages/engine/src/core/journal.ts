@@ -42,9 +42,9 @@ export class Journal {
           ALTER TABLE messages ADD COLUMN resultId TEXT REFERENCES messages(id);
           CREATE UNIQUE INDEX IF NOT EXISTS session_file ON sessions(history); CREATE UNIQUE INDEX IF NOT EXISTS pi_identity ON sessions(pi);
            PRAGMA user_version=2`);
-        if (version !== 3) this.db.exec(`ALTER TABLE messages ADD COLUMN acceptedLeaf TEXT;
-          UPDATE messages SET acceptedLeaf=anchor WHERE "to"=(SELECT root FROM scope) AND attemptPi IS NOT NULL;
-          PRAGMA user_version=3`);
+        // Older schemas cannot prove where the root was at acceptance. Do not
+        // manufacture that evidence from an attempt made at a later leaf.
+        if (version !== 3) this.db.exec('ALTER TABLE messages ADD COLUMN acceptedLeaf TEXT; PRAGMA user_version=3');
       });
     } catch (error) { this.db.close(); throw error; }
   }
