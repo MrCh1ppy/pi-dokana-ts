@@ -21,7 +21,7 @@ export function history(file: string, pi: string, workspace: string, leaf?: stri
     if (!e || active.has(id)) throw new Error('Invalid history branch');
     active.add(id); id = e.parentId;
   }
-  return { tip, active, evidence(m: Delivery, anchor: string | null) {
+  return { tip, active, evidence(m: Delivery, anchor: string | null, custom: boolean) {
     if (anchor && !active.has(anchor)) return 'wrong branch';
     let match: string | undefined;
     for (const e of entries) {
@@ -33,8 +33,14 @@ export function history(file: string, pi: string, workspace: string, leaf?: stri
       let candidate: Partial<Delivery>;
       try { candidate = JSON.parse(text) as Partial<Delivery>; } catch { continue; }
       if (candidate.id !== m.id) continue;
+      if (custom !== (e.type === 'custom_message')) return 'wrong message kind';
       if (match || candidate.from !== m.from || candidate.to !== m.to || candidate.text !== m.text) return 'conflicting message ID';
       if (!active.has(e.id)) return 'message on another branch';
+      if (anchor) {
+        let parent = e.parentId;
+        while (parent && parent !== anchor) parent = byId.get(parent)?.parentId ?? null;
+        if (parent !== anchor) return 'message predates attempt';
+      }
       match = 'written to context';
     }
     return match ?? 'not in history';

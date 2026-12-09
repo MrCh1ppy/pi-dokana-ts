@@ -31,7 +31,7 @@ export interface Controls {
 }
 
 export interface Instance {
-  position?(): {file: string; pi: string; leaf: string | null};
+  position?(): {workspace: string; file: string; pi: string; leaf: string | null};
   history: string;
   idle(): boolean;
   /** Admission only, never wait for model completion here. */

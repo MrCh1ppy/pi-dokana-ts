@@ -7,16 +7,16 @@ import type { Position } from './history.js';
 import { Journal } from './journal.js';
 import type { Identity, Letter, StoredActor } from './journal.js';
 
-interface Options {
+export interface EngineOptions {
   database: string; identity: Identity; open: OpenInstance;
   /** Read the current host session, not a captured session ID. */
-  current(): Position & { workspace: string };
+  current(): Position & { workspace: string; idle?: boolean };
   /** Enqueue a `dokana` custom message with JSON.stringify(message) as content. */
   receive(message: Delivery): void;
   onError(error: unknown): void;
 }
 
-export function openEngine(options: Options) {
+export function openEngine(options: EngineOptions) {
   const scope = { ...options.identity, workspace: realpathSync(options.identity.workspace), file: resolve(options.identity.file) };
   function rootPosition() {
     const pos = options.current();
@@ -26,7 +26,7 @@ export function openEngine(options: Options) {
   rootPosition();
   const journal = new Journal(options.database, scope);
   const { db } = journal;
-  const actor = (id: string) => journal.actors().find(a => a.id === id);
+  const actor = (id: string) => journal.actor(id);
   interface Slot { instance?: Instance; seen: Set<string> }
   const slots = new Map<string, Slot>();
   const releasing = new Map<string, Promise<void>>();
@@ -64,18 +64,19 @@ export function openEngine(options: Options) {
   function evidence(m: Letter) {
     const a = actor(m.to);
     if (!a) throw new Error('Missing recipient');
+    if ((m.attemptPi && a.pi !== m.attemptPi) || (m.attemptFile && a.history !== m.attemptFile)) throw new Error('Attempt history identity changed');
     const leaf = m.to === scope.root ? rootPosition().leaf : slots.get(m.to)?.instance?.position?.().leaf;
-    return branch(a, leaf)?.evidence(m, m.anchor) ?? 'no JSONL';
+    return branch(a, leaf)?.evidence(m, m.anchor, m.to === scope.root) ?? 'no JSONL';
   }
   function diagnose(m: Letter) {
     try { return evidence(m); } catch (err) { return err instanceof Error ? err.message : 'Unreadable history'; }
   }
-  const inbox = (id: string) => journal.letters().filter(m => m.to === id);
+  const inbox = (id: string) => journal.inbox(id);
   function release(id: string) {
     const slot = slots.get(id);
     slots.delete(id); // Invalidate tools and callbacks before abort/dispose.
     if (!slot?.instance) return releasing.get(id);
-    const p = Promise.resolve().then(() => slot.instance?.close()).finally(() => { releasing.delete(id); });
+    const p = Promise.resolve().then(() => slot.instance?.close()).finally(() => { releasing.delete(id); notify(); });
     releasing.set(id, p);
     return p;
   }
@@ -91,7 +92,7 @@ export function openEngine(options: Options) {
       spawn(profile) {
         authorize();
         const child = randomUUID();
-        db.prepare('INSERT INTO sessions(id,parent,profile) VALUES(?,?,?)').run(child, id, profile ?? null);
+        db.prepare('INSERT INTO sessions(id,parent,profile,createdDuring) VALUES(?,?,?,?)').run(child, id, profile ?? null, slot?.seen.values().next().value ?? null);
         notify(); return child;
       },
       send: async (to, text) => {
@@ -118,10 +119,7 @@ export function openEngine(options: Options) {
       },
     };
   }
-  function next(id: string) {
-    const messages = inbox(id);
-    return messages.some(m => m.state === 'needs_review') ? undefined : messages.find(m => m.state === 'pending');
-  }
+  const next = (id: string) => journal.next(id);
   function settle(a: StoredActor, slot: Slot, body: string | undefined) {
     if (closed || slots.get(a.id) !== slot) return;
     const ids = [...slot.seen]; slot.seen.clear();
@@ -159,21 +157,26 @@ export function openEngine(options: Options) {
             idle() {
               // Run after admission. A new delivery that beat disposal either
               // owns the busy instance or waits for its close, never both.
-              void Promise.resolve(tasks.get(id)).then(async () => {
-                if (valid() && fresh.instance?.idle() && !next(id)) await release(id);
-              }).catch((err: unknown) => { options.onError(err); });
+              async function afterAdmission() {
+                while (valid() && tasks.has(id)) await tasks.get(id);
+                if (valid() && fresh.instance?.idle() && !next(id)) {
+                  for (const m of inbox(id).filter(x => x.state === 'attempted' || x.state === 'context')) review(m.id, `Idle without settlement; ${diagnose(m)}`);
+                  await release(id);
+                }
+              }
+              void afterAdmission().catch((err: unknown) => { options.onError(err); });
             }, error(err) { if (valid()) options.onError(err); },
           });
           if (!valid()) { await instance.close(); return; }
           fresh.instance = instance; slot = fresh;
           const pos = instance.position?.();
-          if (!pos || (a.pi && a.pi !== pos.pi) || (a.history && a.history !== pos.file)) throw new Error('Driver identity mismatch');
+          if (!pos || realpathSync(pos.workspace) !== scope.workspace || pos.file !== instance.history || (a.pi && a.pi !== pos.pi) || (a.history && a.history !== pos.file)) throw new Error('Driver identity mismatch');
           db.prepare('UPDATE sessions SET history=?, pi=? WHERE id=?').run(pos.file, pos.pi, id);
         }
         host();
         const pos = id === scope.root ? rootPosition() : slot?.instance?.position?.();
         if (!pos) throw new Error('Missing Pi position');
-        db.prepare("UPDATE messages SET state='attempted',anchor=? WHERE id=?").run(pos.leaf, m.id);
+        db.prepare("UPDATE messages SET state='attempted',anchor=?,attemptFile=?,attemptPi=? WHERE id=?").run(pos.leaf, pos.file, pos.pi, m.id);
         notify();
         const envelope = {id: m.id, from: m.from, to: id, text: m.text};
         if (id === scope.root) options.receive(envelope);
@@ -191,7 +194,7 @@ export function openEngine(options: Options) {
   function wake(id: string) {
     if (closed || tasks.has(id)) return;
     const task = Promise.resolve().then(() => drain(id)).finally(() => {
-      tasks.delete(id);
+      tasks.delete(id); notify();
       if (!closed && next(id)) wake(id);
     });
     tasks.set(id, task); void task.catch((err: unknown) => { options.onError(err); });
@@ -201,19 +204,23 @@ export function openEngine(options: Options) {
     for (const m of journal.letters()) {
       if (m.state === 'attempted' || m.state === 'context') review(m.id, `Interrupted; ${diagnose(m)}; completion unknown`);
     }
-    for (const a of journal.actors()) if (next(a.id)) wake(a.id);
+    const recipients = new Set(journal.letters().filter(m => m.state === 'pending').map(m => m.to));
+    for (const id of recipients) if (next(id)) wake(id);
   } catch (err) { db.close(); throw err; }
 
   return { controls: controls(scope.root),
-    snapshot() { host(); return { sessions: journal.actors(), messages: journal.letters() }; },
+    snapshot() { host(); return { sessions: journal.actors(), messages: journal.letters(), busy: [...new Set([...tasks.keys(),...slots.keys(),...releasing.keys()])] }; },
     subscribe(fn: () => void) { host(); listeners.add(fn); return () => { listeners.delete(fn); }; },
     rootObserved(message: Delivery) {
+      if (closed) return;
       host();
+      if (message.to !== scope.root) return;
       db.prepare(`UPDATE messages SET state='context' WHERE state='attempted' AND "to"=? AND id=? AND "from"=? AND text=?`)
         .run(scope.root, message.id, message.from, message.text);
       notify();
     },
     rootSettled(success: boolean) {
+      if (closed) return;
       host(); const a = actor(scope.root);
       if (!a) throw new Error('Missing root');
       const ids: string[] = [];
@@ -225,10 +232,12 @@ export function openEngine(options: Options) {
       journal.settle(a, ids, success ? 'root settled' : undefined, rootPosition().leaf); notify();
     },
     decide(id: string, choice: 'retry' | 'abandon', reason: string) {
-      host(); if (!reason.trim()) throw new Error('Decision reason required');
+      host(); if (!['abandon','retry'].includes(choice)) throw new Error('Invalid decision');
+      if (!reason.trim()) throw new Error('Decision reason required');
       const m = journal.letters().find(x => x.id === id);
       if (m?.state !== 'needs_review') throw new Error('Message is not awaiting review');
       if (slots.has(m.to) || tasks.has(m.to) || releasing.has(m.to)) throw new Error('Recipient is busy');
+      if (choice === 'retry' && m.to === scope.root && rootPosition().idle !== true) throw new Error('Root idle fence required');
       const proof = diagnose(m);
       if (choice === 'retry' && (actor(m.to)?.stopped || !['no JSONL','not in history','written to context'].includes(proof))) throw new Error(`Unsafe retry: ${proof}`);
       const reset = choice === 'retry' && proof === 'no JSONL' && m.to !== scope.root;

@@ -5,16 +5,16 @@ import { json } from 'node:stream/consumers';
 import { ModelRuntime } from '@earendil-works/pi-coding-agent';
 
 export interface Payload { model: string; messages: {role: string; content: unknown}[]; tools: {function: {name: string}}[] }
-export type Answer = string | { name: string; args: Record<string, unknown> };
+export type Answer = string | { name: string; args: Record<string, unknown> } | {truncated: string};
 export async function localModel(dir: string, answer: (p: Payload) => Answer | Promise<Answer>, fail: (e: unknown) => void) {
   let call = 0;
   const server = createServer((req, res) => {
     async function run() {
       const p = await json(req) as Payload;
       const out = await answer(p);
-      const delta = typeof out === 'string' ? {content: out} : {tool_calls: [{index: 0, id: `tool-${String(++call)}`, type: 'function', function: {name: out.name, arguments: JSON.stringify(out.args)}}]};
+      const delta = typeof out === 'string' ? {content: out} : 'truncated' in out ? {content:out.truncated} : {tool_calls: [{index: 0, id: `tool-${String(++call)}`, type: 'function', function: {name: out.name, arguments: JSON.stringify(out.args)}}]};
       res.writeHead(200, {'content-type':'text/event-stream'});
-      for (const [data, reason] of [[{role:'assistant', ...delta}, null], [{}, typeof out === 'string' ? 'stop' : 'tool_calls']]) {
+      for (const [data, reason] of [[{role:'assistant', ...delta}, null], [{}, typeof out === 'string' ? 'stop' : 'truncated' in out ? 'length' : 'tool_calls']]) {
         res.write(`data: ${JSON.stringify({id:'test', model:p.model, choices:[{index:0, delta:data, finish_reason:reason}]})}\n\n`);
       }
       res.end('data: [DONE]\n\n');

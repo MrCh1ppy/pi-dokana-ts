@@ -23,7 +23,7 @@ await test('three Pi sessions interleave tools; the next model payload consumes 
     const role = roles.find(r => prompt.includes(`profile:${r}`)); assert.ok(role);
     const tools = p.messages.filter(m => m.role === 'tool');
     const users = p.messages.filter(m => m.role === 'user');
-    assert.deepEqual(p.tools.map(x => x.function.name).sort(), [`gate_${role}`, 'send','spawn','stop']);
+    assert.deepEqual(p.tools.map(x => x.function.name).sort(), role === 'A' ? ['gate_A','send','spawn','stop'] : [`gate_${role}`,'send']);
     const call = (name: string, args: Record<string, unknown> = {}) => ({name,args});
     if (role !== 'A') {
       if (!tools.length) return call(`gate_${role}`);
@@ -49,7 +49,7 @@ await test('three Pi sessions interleave tools; the next model payload consumes 
   t.after(() => { model.close(); });
   const driver = piDriver({cwd:dir, agentDir:dir, sessionDir:dir, ...model, configure(actor) {
     const role = actor.profile ?? ''; const gate = barriers[roles.indexOf(role)]; assert.ok(gate);
-    return {prompt:`profile:${role}`, tools:[defineTool({name:`gate_${role}`,label:'Gate',description:'Wait at test barrier',parameters:Type.Object({}),
+    return {prompt:`profile:${role}`, controls:role === 'A' ? ['spawn','send','stop'] : ['send'], tools:[defineTool({name:`gate_${role}`,label:'Gate',description:'Wait at test barrier',parameters:Type.Object({}),
       async execute() { pids.push(process.pid); gate.entered.resolve(undefined); await gate.release.promise;
         if (role === 'C') throw new Error('ordinary tool failure'); return {content:[{type:'text',text:'ok'}],details:{}}; },
     })]};
@@ -82,4 +82,23 @@ await test('three Pi sessions interleave tools; the next model payload consumes 
     assert.equal(results[0]?.trigger,messages.find(m => m.to === b)?.id);
   }
   await Promise.race([scenario(),failure.promise]);
+});
+
+await test('truncated Pi output needs review without publishing partial text or cancelling a sibling', async t => {
+  const dir = await mkdtemp(join(tmpdir(),'failure-'));
+  const fault = Promise.withResolvers<never>(), failed = Promise.withResolvers<undefined>(), result = Promise.withResolvers<Delivery>();
+  const model = await localModel(dir,p => JSON.stringify(p.messages.at(-1)).includes('truncate') ? {truncated:'do not forward'} : 'healthy',fault.reject);
+  t.after(() => { model.close(); });
+  const file = join(dir,'host.jsonl');
+  const engine = openEngine({database:join(dir,'db'),identity:{workspace:dir,file,root:'J',branch:null},current:() => ({workspace:dir,file,pi:'J',leaf:null}),
+    open:piDriver({cwd:dir,sessionDir:dir,agentDir:dir,...model}),receive:m => { result.resolve(m); }, onError:e => {
+      if (e instanceof Error && e.message.includes('without a final assistant text')) failed.resolve(undefined); else fault.reject(e);
+    }});
+  t.after(async () => { await engine.close(); });
+  const bad = engine.controls.spawn(), good = engine.controls.spawn();
+  await Promise.all([engine.controls.send(bad,'truncate'),engine.controls.send(good,'ok')]);
+  const [,receipt] = await Promise.race([Promise.all([failed.promise,result.promise]),fault.promise]);
+  assert.equal(receipt.from,good); assert.equal(receipt.text,'healthy');
+  const rows = engine.snapshot().messages; assert.equal(rows.find(m => m.to === bad)?.state,'needs_review');
+  assert.deepEqual(rows.filter(m => m.kind === 'result').map(m => m.from),[good]);
 });

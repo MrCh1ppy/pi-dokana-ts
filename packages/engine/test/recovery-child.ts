@@ -32,6 +32,7 @@ const engine = openEngine({database, identity:{workspace:dir,root:rootId,file,br
       if (mode === 'nojson') freeze(mode);
       await i.submit(m);
       if (mode === 'queued' && m.text === 'second') freeze(mode);
+      if (mode === 'ordered-resume' && m.text === 'third') signal('all admitted');
     }};
   },
   receive(m: Delivery) {
@@ -51,6 +52,10 @@ process.on('message', (command: string) => {
       const id = engine.controls.spawn();
       const sent = engine.controls.send(id,'first');
       if (mode === 'pending') freeze(mode);
+      if (mode === 'order') {
+        const tail = ['second','third'].map(text => engine.controls.send(id,text));
+        const close = engine.close(); await Promise.all([sent,close,...tail]); process.disconnect(); return;
+      }
       await sent;
       if (mode === 'queued') await engine.controls.send(id,'second');
     } else if (command === 'inspect') {

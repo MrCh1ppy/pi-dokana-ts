@@ -24,7 +24,9 @@ export function agentTools(controls: Controls) {
 
 export function piDriver(options: Pick<CreateAgentSessionOptions, 'model' | 'modelRuntime'> & {
   cwd: string; agentDir: string; sessionDir: string;
-  configure?: (actor: Actor) => Pick<CreateAgentSessionOptions, 'model' | 'thinkingLevel'> & { prompt?: string; tools?: ToolDefinition[]; builtinTools?: string[] };
+  configure?: (actor: Actor) => Pick<CreateAgentSessionOptions, 'model' | 'thinkingLevel'> & {
+    prompt?: string; tools?: ToolDefinition[]; builtinTools?: string[]; controls?: (keyof Controls)[];
+  };
 }): OpenInstance {
   return async (actor, controls, events) => {
     const { cwd, agentDir, sessionDir } = options;
@@ -38,7 +40,8 @@ export function piDriver(options: Pick<CreateAgentSessionOptions, 'model' | 'mod
       noExtensions: true, disabledBuiltinExtensions: ['mcp', 'codemode'], noSkills: true, noPromptTemplates: true,
       noThemes: true, noContextFiles: true, systemPrompt: `Your address is ${actor.id}. Your final answer goes to your parent ${actor.parent}.\n${config?.prompt ?? ''}`, appendSystemPrompt: [] });
     await resourceLoader.reload();
-    const customTools = [...agentTools(controls), ...(config?.tools ?? [])];
+    const enabled = new Set<string>(config?.controls ?? ['spawn','send','stop']);
+    const customTools = [...agentTools(controls).filter(t => enabled.has(t.name)), ...(config?.tools ?? [])];
     if (new Set(customTools.map(t => t.name)).size !== customTools.length) throw new Error('Duplicate tool');
     const { session } = await createAgentSession({ ...options, ...config, sessionManager: manager, resourceLoader, settingsManager,
       customTools, tools: [...customTools.map(tool => tool.name), ...(config?.builtinTools ?? [])] });
@@ -63,7 +66,7 @@ export function piDriver(options: Pick<CreateAgentSessionOptions, 'model' | 'mod
         void session.waitForIdle().then(() => { events.idle(); }, (error: unknown) => { events.error(error); });
       }
     });
-    return { history, position: () => ({file: history, pi: manager.getSessionId(), leaf: manager.getLeafId()}), idle: () => session.isIdle,
+    return { history, position: () => ({workspace:manager.getCwd(), file: history, pi: manager.getSessionId(), leaf: manager.getLeafId()}), idle: () => session.isIdle,
       submit(message) {
         const input = JSON.stringify(message);
         submitted.set(input, message.id);
