@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 
 export interface Actor {
+  profile?: string;
   id: string;
   parent: string;
   history?: string;
@@ -24,12 +25,13 @@ class MemoryStore extends Map<string, Actor> implements ActorStore {
 }
 
 export interface Controls {
-  spawn(): string;
+  spawn(profile?: string): string;
   send(to: string, text: string): Promise<void>;
   stop(child: string): Promise<void>;
 }
 
 export interface Instance {
+  position?(): {file: string; pi: string; leaf: string | null};
   history: string;
   idle(): boolean;
   /** Admission only, never wait for model completion here. */
