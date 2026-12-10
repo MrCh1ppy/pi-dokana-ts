@@ -31,6 +31,7 @@ class Model(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        assert body["model"] == "fixture"
         messages = body["messages"]
         prompt = str(messages[0]["content"])
         last = str(messages[-1]["content"])
@@ -63,6 +64,7 @@ class Model(http.server.BaseHTTPRequestHandler):
                     {"profile": CHILD, "message": "Investigate evidence.txt read-only."},
                 )
         elif "You are Alfred" in prompt:
+            assert names == ["send_message", "spawn_agent", "stop_agent"], names
             if "EXPLORER-EVIDENCE" in last:
                 text = "ALFRED-EVIDENCE"
             elif messages[-1]["role"] == "tool":
@@ -73,9 +75,7 @@ class Model(http.server.BaseHTTPRequestHandler):
                     {"profile": "explorer", "message": "Read evidence.txt, do not modify it."},
                 )
         else:
-            assert (
-                "You are the Explorer" if DIRECT else "You are Explorer"
-            ) in prompt and names == [
+            assert "You are the Explorer" in prompt and names == [
                 "find",
                 "grep",
                 "ls",
@@ -239,7 +239,8 @@ def main(base):
     )
     subprocess.run(["npm", "ls", "@earendil-works/pi-coding-agent"], env=env, cwd=app, check=True)
     extension = app / "node_modules/@dokana/extension"
-    assert (extension / "dist/agents/catalog.json").is_file() and not extension.is_symlink()
+    bundled = extension / "dist/agents"
+    assert (bundled / "catalog.json").is_file() and not extension.is_symlink()
     server = ModelServer(("127.0.0.1", 0), Model)
     server.errors, server.signal = os.pipe()
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -264,17 +265,18 @@ def main(base):
     os.mkfifo(fifo)
     pipe = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
     env.update(DOKANA_TEST_ROOT=str(base / "root.jsonl"), DOKANA_TEST_EVENTS=str(fifo))
+    # Keep the installed prompts, root selection and permissions; use only the loopback model.
+    assets = base / "fixture-assets"
+    shutil.copytree(bundled, assets)
+    catalog = assets / "catalog.json"
+    config = json.loads(catalog.read_text())
+    for role in config["profiles"].values():
+        role["model"] = {"provider": "local", "id": "fixture"}
+        role["thinking"] = "off"
+    catalog.write_text(json.dumps(config))
+    env["PI_DOKANA_ASSETS"] = str(assets)
     if DIRECT:
-        assets = base / "opencode"
-        shutil.copytree(extension / "dist/agents/opencode", assets)
-        env["PI_DOKANA_ASSETS"] = str(assets)
-        # Explicit model selection appends history, including during tree navigation.
-        catalog = assets / "catalog.json"
-        config = json.loads(catalog.read_text())
-        for role in config["profiles"].values():
-            role["model"] = {"provider": "local", "id": "fixture"}
-            role["thinking"] = "off"
-        catalog.write_text(json.dumps(config))
+        env["PI_DOKANA_CONFIG"] = str(bundled / "direct-alfred.json")
     settings = {
         "packages": [str(extension)],
         "defaultProvider": "local",

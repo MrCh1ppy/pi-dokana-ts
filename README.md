@@ -1,6 +1,6 @@
 # Pi Dokana
 
-Dokana binds the existing Pi foreground session to a tree of in-process agents. Jester can delegate to Alfred, and Alfred to the read-only Explorer. Identified custom messages carry information, not new user requests or grants. SQLite records the inboxes; no daemon is required.
+Dokana binds the existing Pi foreground session to a tree of in-process agents. By default Jester delegates to Alfred, and Alfred can delegate to Oracle, Explorer, Low Worker, Medium Worker and Frontend Worker. Identified custom messages carry information, not new user requests or grants. SQLite records the inboxes; no daemon is required.
 
 ## Verify
 
@@ -30,13 +30,13 @@ mkdir -p "$PI_CODING_AGENT_DIR"
 node --input-type=module -e 'import {writeFileSync} from "node:fs"; writeFileSync(process.env.PI_CODING_AGENT_DIR+"/settings.json", JSON.stringify({steeringMode:"all",packages:[process.env.DOKANA_APP+"/node_modules/@dokana/extension"]}),{flag:"wx"})'
 ```
 
-Configure your model in this private agent directory (e.g. `models.json` for a local endpoint). From the intended workspace launch `"$DOKANA_APP/node_modules/.bin/pi" --session "$DOKANA_APP/root.jsonl"`. Both packages must resolve the same Pi peer. The package's `pi.extensions` manifest loads the built extension; do not also load that entry with `-e`. Keep the same state directory, workspace and session file to resume. `--no-session` cannot provide durable recovery.
+Configure the providers and explicit model IDs in the [bundled role catalog](agents/catalog.json) in this private Pi environment before launching. Unavailable model IDs fail at selection, with no fallback. From the intended workspace launch `"$DOKANA_APP/node_modules/.bin/pi" --session "$DOKANA_APP/root.jsonl"`. Both packages must resolve the same Pi peer. The package's `pi.extensions` manifest loads the built extension; do not also load that entry with `-e`. Keep the same state directory, workspace and session file to resume. `--no-session` cannot provide durable recovery.
 
 **Queue precondition:** the stock host consumes one steering input at a time by default. The extension API cannot set or inspect the live agent's steering mode. Dokana checks effective settings at binding and refuses if they do not say `all`. Use the stock CLI with these settings **before startup**. Do not override the mode in `/settings`, project configuration or another extension during the binding. Restart after configuration changes. Without the matching dedicated directory variables the extension only provides setup guidance; it does not take over ordinary Pi's tools.
 
 ## Operate
 
-- `/dokana allow` grants delegation for the current binding. State the actual task and limits separately. Reload, session replacement and branch navigation revoke the grant. The bundled profiles cannot mutate files or invoke a shell. Model tool restrictions are **not** an OS sandbox; install only trusted extensions and profiles.
+- `/dokana allow` grants delegation for the current binding. State the actual task and limits separately. Reload, session replacement and branch navigation revoke the grant. Jester and Alfred have only collaboration tools; Oracle and Explorer are read-only; workers have edit, write and shell tools. Deep Worker is defined but cannot be delegated to with the bundled catalog. Model tool restrictions are **not** an OS sandbox; install only trusted extensions and profiles.
 - The model tools are `spawn_agent(profile,message)`, `send_message(target,content)` and `stop_agent(target)`. A child and its initial message are committed together. Caller identity comes from the binding, not arguments. Stop a direct child only after its descendants have stopped; a refusal lists the blocking IDs and does not cancel anyone. Relayed text cannot run a human command.
 - `/dokana inspect` shows logical addresses, parentage, messages, attempts and review IDs. `/dokana retry ID reason` and `/dokana abandon ID reason` are human decisions. Inspect the history and possible effects first: retry creates a new ID and **can repeat external effects**. A review blocks only its recipient's inbox.
 - `PI_DOKANA_ASSETS` selects a trusted catalog/prompt directory. `PI_DOKANA_CONFIG` selects a root JSON file, for example the installed `dist/agents/direct-alfred.json`. Use absolute paths. See [role configuration](agents/README.md).
