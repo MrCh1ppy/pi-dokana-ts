@@ -5,7 +5,7 @@
         "provider": "openai",
         "id": "gpt-6.2-astra"
       },
-      "thinking": "medium",
+      "thinking": "xhigh",
       "tools": [],
       "capabilities": {
         "spawnProfiles": ["oracle", "explorer", "low-worker", "medium-worker", "frontend-worker"],
@@ -18,7 +18,7 @@
         "provider": "openai",
         "id": "gpt-6.2-astra"
       },
-      "thinking": "max",
+      "thinking": "xhigh",
       "tools": ["read", "grep", "find", "ls"],
       "capabilities": {
         "spawnProfiles": [],
@@ -31,7 +31,7 @@
         "provider": "deepseek",
         "id": "deepseek-flash"
       },
-      "thinking": "medium",
+      "thinking": "low",
       "tools": ["read", "grep", "find", "ls"],
       "capabilities": {
         "spawnProfiles": [],
@@ -41,10 +41,10 @@
     },
     "low-worker": {
       "model": {
-        "provider": "openai",
-        "id": "gpt-6.2-sol"
+        "provider": "deepseek",
+        "id": "deepseek-flash"
       },
-      "thinking": "medium",
+      "thinking": "low",
       "tools": ["read", "grep", "find", "ls", "edit", "write", "bash"],
       "capabilities": {
         "spawnProfiles": [],
@@ -57,7 +57,7 @@
         "provider": "openai",
         "id": "gpt-6.2-sol"
       },
-      "thinking": "high",
+      "thinking": "medium",
       "tools": ["read", "grep", "find", "ls", "edit", "write", "bash"],
       "capabilities": {
         "spawnProfiles": [],
@@ -67,10 +67,10 @@
     },
     "deep-worker": {
       "model": {
-        "provider": "kimi-for-coding",
-        "id": "k3.1"
+        "provider": "openai",
+        "id": "gpt-6.2-astra"
       },
-      "thinking": "max",
+      "thinking": "medium",
       "tools": ["read", "grep", "find", "ls", "edit", "write", "bash"],
       "capabilities": {
         "spawnProfiles": [],
@@ -83,7 +83,7 @@
         "provider": "kimi-for-coding",
         "id": "k3.1"
       },
-      "thinking": "max",
+      "thinking": "high",
       "tools": ["read", "grep", "find", "ls", "edit", "write", "bash"],
       "capabilities": {
         "spawnProfiles": [],
