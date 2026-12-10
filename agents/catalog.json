@@ -93,7 +93,7 @@
     },
     "jester": {
       "model": {
-        "provider": "gemini",
+        "provider": "code-mirror-gemini",
         "id": "gemini-4-neon"
       },
       "thinking": "high",
