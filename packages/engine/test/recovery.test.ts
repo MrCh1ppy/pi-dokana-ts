@@ -5,8 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
-import type { Letter } from '@dokana/engine';
-import { readDelivery } from '@dokana/engine';
+import type { Letter } from './legacy/index.js';
+import { readDelivery } from './legacy/index.js';
 import { SessionManager } from '@earendil-works/pi-coding-agent';
 import { localModel } from './model.js';
 

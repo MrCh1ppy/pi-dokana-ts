@@ -6,10 +6,10 @@ import type {
   MessageId,
   SessionId,
   openEngine,
-} from '@dokana/engine';
+} from './legacy/index.js';
 type Distinct<A, B> = A extends B ? false : B extends A ? false : true;
 type Check<T extends true> = T;
-// These assertions compile against the installed public signatures, not just the aliases.
+// These assertions cover the historical reference engine contracts, not the public API.
 export type IdentityContract = [
   Check<Distinct<Actor['id'], Delivery['id']>>,
   Check<Distinct<InstanceToken, SessionId | MessageId>>,

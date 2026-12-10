@@ -9,6 +9,96 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 const packages = ['engine', 'extension'] as const;
 type Workspace = (typeof packages)[number];
 
+// Exact white-box edges for tests of real implementations without production test hooks.
+const engineTestImports = new Map<string, readonly string[]>([
+  ['test/root.test.ts', ['../dist/pi/history.js', '../dist/sqlite/journal.js']],
+  ['test/child-resources.test.ts', ['../dist/pi/child-resources.js']],
+  ['test/rpc.transport.test.ts', ['../dist/core/rpc.js']],
+  ['test/metrics.unit.test.ts', ['../dist/core/metrics.js']],
+  ['test/thread-isolation-child.ts', ['../dist/core/metrics.js']],
+  [
+    'test/manager.test.ts',
+    [
+      '../dist/core/mail.js',
+      '../dist/core/rpc.js',
+      '../dist/manager/api.js',
+      '../dist/manager/manager.js',
+      '../dist/runtime/protocol.js',
+      '../dist/storage/client.js',
+    ],
+  ],
+  ['test/storage-migration.test.ts', ['../dist/storage/client.js']],
+  ['test/failure-evidence.test.ts', ['../dist/storage/client.js']],
+  [
+    'test/storage.unit.test.ts',
+    [
+      '../dist/core/engine.js',
+      '../dist/core/mail.js',
+      '../dist/core/rpc.js',
+      '../dist/core/store.js',
+      '../dist/core/wire.js',
+      '../dist/sqlite/journal.js',
+      '../dist/storage/client.js',
+    ],
+  ],
+  ['test/runtime-worker.test.ts', ['../dist/runtime/client.js', '../dist/runtime/protocol.js']],
+  [
+    'test/legacy/durable.ts',
+    ['../../dist/core/engine.js', '../../dist/core/history.js', '../../dist/core/store.js'],
+  ],
+  [
+    'test/legacy/index.ts',
+    [
+      '../../dist/core/engine.js',
+      '../../dist/core/history.js',
+      '../../dist/core/mail.js',
+      '../../dist/core/store.js',
+      '../../dist/pi/history.js',
+      '../../dist/sqlite/journal.js',
+      '../../dist/sqlite/writer.js',
+    ],
+  ],
+  [
+    'test/legacy/pi-driver.ts',
+    [
+      '../../dist/core/engine.js',
+      '../../dist/core/mail.js',
+      '../../dist/pi/child-resources.js',
+      '../../dist/pi/driver.js',
+    ],
+  ],
+]);
+
+const piSdk = '@earendil-works/pi-coding-agent';
+
+function engineLayerAllows(filename: string, path: string, typeOnly: boolean): boolean {
+  const [, layer] = filename.split('/');
+  const core = path.startsWith('core/') && path !== 'core/durable.js';
+  if (filename === 'src/index.ts')
+    return core || path === 'manager/api.js' || path === 'manager/manager.js';
+  if (layer === 'manager')
+    return (
+      core ||
+      path.startsWith('manager/') ||
+      ['runtime/client.js', 'runtime/protocol.js', 'storage/client.js'].includes(path)
+    );
+  if (layer === 'ui') return core || path.startsWith('ui/') || path === 'index.js';
+  if (layer === 'runtime' || layer === 'storage') {
+    if (filename === `src/${layer}/protocol.ts`)
+      return core || (layer === 'runtime' && typeOnly && path === 'pi/worker-protocol.js');
+    if (filename === `src/${layer}/client.ts`) return core || path === `${layer}/protocol.js`;
+    return (
+      core ||
+      path.startsWith(`${layer}/`) ||
+      (layer === 'runtime'
+        ? path.startsWith('pi/')
+        : path.startsWith('sqlite/') || path === 'pi/history.js')
+    );
+  }
+  if (layer === 'pi' || layer === 'sqlite') return core || path.startsWith(`${layer}/`);
+  return true;
+}
+
 function violations(workspace: Workspace, filename: string, text: string): string[] {
   const base = resolve(root, 'packages', workspace);
   const from = resolve(base, filename);
@@ -19,32 +109,20 @@ function violations(workspace: Workspace, filename: string, text: string): strin
   const source = ts.createSourceFile(from, text, ts.ScriptTarget.Latest, true);
   const errors: string[] = [];
 
-  function check(specifier: string): void {
-    // This white-box test counts real history reads through startEngine without a public test hook.
+  function check(specifier: string, typeOnly = false, trustedSettings = false): void {
+    if (workspace === 'engine' && engineTestImports.get(filename)?.includes(specifier)) return;
     if (
-      workspace === 'engine' &&
-      filename === 'test/root.test.ts' &&
-      (specifier === '../dist/core/durable.js' ||
-        specifier === '../dist/pi/history.js' ||
-        specifier === '../dist/sqlite/journal.js')
-    )
-      return;
-    // This white-box test exercises the real child resource loader without a public test hook.
-    if (
-      workspace === 'engine' &&
-      filename === 'test/child-resources.test.ts' &&
-      specifier === '../dist/pi/child-resources.js'
+      workspace === 'extension' &&
+      filename === 'test/root-ui.unit.test.ts' &&
+      specifier === '../dist/line-shell.js'
     )
       return;
     if (specifier.startsWith('./') || specifier.startsWith('../')) {
       const path = relative(allowedDir, resolve(from, '..', specifier));
-      const layer = filename.split('/')[1];
       if (
         workspace === 'engine' &&
         filename.startsWith('src/') &&
-        (layer === 'pi' || layer === 'sqlite') &&
-        !path.startsWith(`${layer}/`) &&
-        !path.startsWith('core/')
+        !engineLayerAllows(filename, path, typeOnly)
       ) {
         errors.push(`${filename}: forbidden layer ${specifier}`);
         return;
@@ -60,16 +138,25 @@ function violations(workspace: Workspace, filename: string, text: string): strin
     } else if (
       (specifier.startsWith('node:') &&
         isBuiltin(specifier) &&
-        specifier !== 'node:module' &&
+        (specifier !== 'node:module' ||
+          (workspace === 'engine' &&
+            [
+              'test/fixtures/worker-gate-preload.ts',
+              'test/fixtures/failure-worker-preload.ts',
+            ].includes(filename))) &&
         (specifier !== 'node:sqlite' ||
           (workspace === 'engine' &&
             (filename.startsWith('src/sqlite/') || filename.startsWith('test/'))))) ||
       (specifier === `@dokana/${workspace}` && filename.startsWith('test/')) ||
       (workspace === 'engine' &&
-        (filename.startsWith('src/pi/') || filename.startsWith('test/')) &&
-        ['@earendil-works/pi-coding-agent', 'typebox'].includes(specifier)) ||
+        (filename.startsWith('src/pi/') ||
+          filename.startsWith('test/') ||
+          (filename.startsWith('src/runtime/') &&
+            !/^src\/runtime\/(?:client|protocol)\.ts$/u.test(filename))) &&
+        [piSdk, 'typebox'].includes(specifier)) ||
       (workspace === 'extension' &&
-        (specifier === '@dokana/engine' || specifier === '@earendil-works/pi-coding-agent'))
+        (specifier === '@dokana/engine' ||
+          (specifier === piSdk && (typeOnly || trustedSettings || filename.startsWith('test/')))))
     ) {
       return;
     }
@@ -77,12 +164,39 @@ function violations(workspace: Workspace, filename: string, text: string): strin
   }
 
   function visit(node: ts.Node): void {
-    if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
+    if (ts.isImportDeclaration(node)) {
+      if (ts.isStringLiteralLike(node.moduleSpecifier)) {
+        const clause = node.importClause;
+        const elements =
+          !clause?.name && clause?.namedBindings && ts.isNamedImports(clause.namedBindings)
+            ? clause.namedBindings.elements
+            : undefined;
+        const typeOnly =
+          clause?.phaseModifier === ts.SyntaxKind.TypeKeyword ||
+          (!!elements?.length && elements.every((item) => item.isTypeOnly));
+        // Trusted CLI configuration may read the SDK's settings; this does not grant
+        // access to SessionManager, ModelRuntime, or any SDK execution surface.
+        const trustedSettings =
+          !!elements?.length &&
+          elements.every(
+            (item) =>
+              item.isTypeOnly || (item.propertyName ?? item.name).text === 'SettingsManager',
+          );
+        check(node.moduleSpecifier.text, typeOnly, trustedSettings);
+      }
+    } else if (ts.isExportDeclaration(node)) {
       if (node.moduleSpecifier && ts.isStringLiteralLike(node.moduleSpecifier))
-        check(node.moduleSpecifier.text);
+        check(
+          node.moduleSpecifier.text,
+          node.isTypeOnly ||
+            (node.exportClause &&
+              ts.isNamedExports(node.exportClause) &&
+              !!node.exportClause.elements.length &&
+              node.exportClause.elements.every((item) => item.isTypeOnly)),
+        );
     } else if (ts.isImportTypeNode(node)) {
       if (ts.isLiteralTypeNode(node.argument) && ts.isStringLiteralLike(node.argument.literal))
-        check(node.argument.literal.text);
+        check(node.argument.literal.text, true);
     } else if (
       ts.isImportEqualsDeclaration(node) &&
       ts.isExternalModuleReference(node.moduleReference)
@@ -146,6 +260,64 @@ for (const layer of ['core', 'pi']) {
   }
 }
 assert.equal(violations('extension', 'src/example.ts', 'import "node:sqlite";').length, 1);
+
+for (const [filename, specifier] of [
+  ['src/index.ts', './sqlite/journal.js'],
+  ['src/index.ts', './pi/driver.js'],
+  ['src/index.ts', './core/durable.js'],
+  ['src/index.ts', './storage/client.js'],
+  ['src/manager/manager.ts', '../runtime/worker.js'],
+  ['src/manager/manager.ts', '../storage/worker.js'],
+  ['src/manager/manager.ts', '../pi/history.js'],
+  ['src/ui/controller.ts', '../sqlite/journal.js'],
+  ['src/runtime/client.ts', './entry.js'],
+  ['src/runtime/protocol.ts', '../pi/worker-protocol.js'],
+  ['src/storage/client.ts', '../sqlite/journal.js'],
+  ['src/storage/worker.ts', '../pi/driver.js'],
+  ['src/runtime/worker.ts', '../sqlite/journal.js'],
+  ['test/other.test.ts', '../dist/core/rpc.js'],
+  ['test/rpc.transport.test.ts', '../dist/core/metrics.js'],
+] as const) {
+  assert.equal(
+    violations('engine', filename, `import "${specifier}";`).length,
+    1,
+    `${filename}: ${specifier}`,
+  );
+}
+assert.deepEqual(
+  violations(
+    'engine',
+    'src/manager/manager.ts',
+    'import "../runtime/client.js"; import "../runtime/protocol.js"; import "../storage/client.js";',
+  ),
+  [],
+);
+assert.deepEqual(
+  violations(
+    'engine',
+    'src/runtime/protocol.ts',
+    'export type { AgentEvent } from "../pi/worker-protocol.js";',
+  ),
+  [],
+);
+assert.deepEqual(
+  violations('engine', 'test/rpc.transport.test.ts', 'import "../dist/core/rpc.js";'),
+  [],
+);
+for (const source of [
+  `import { createAgentSession } from "${piSdk}";`,
+  `import { SettingsManager, SessionManager as Settings } from "${piSdk}";`,
+  `await import("${piSdk}");`,
+])
+  assert.equal(violations('extension', 'src/cli.ts', source).length, 1);
+assert.deepEqual(
+  violations(
+    'extension',
+    'src/cli.ts',
+    `import { SettingsManager, type ExtensionContext } from "${piSdk}";`,
+  ),
+  [],
+);
 
 const errors = packages.flatMap((workspace) => {
   const cwd = resolve(root, 'packages', workspace);

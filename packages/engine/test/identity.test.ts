@@ -5,8 +5,8 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { SessionManager } from '@earendil-works/pi-coding-agent';
-import { agentMessage, openEngine, sessionId } from '@dokana/engine';
-import type { Controls, Delivery } from '@dokana/engine';
+import { agentMessage, openEngine, sessionId } from './legacy/index.js';
+import type { Controls, Delivery } from './legacy/index.js';
 
 function fixture() {
   const workspace = mkdtempSync(join(tmpdir(), 'identity-')),

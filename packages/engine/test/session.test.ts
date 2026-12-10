@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { json } from 'node:stream/consumers';
 import { test } from 'node:test';
 import { AgentSession, ModelRuntime, SessionManager } from '@earendil-works/pi-coding-agent';
-import { openEngine, piDriver, readDelivery, sessionId, type SessionId } from '@dokana/engine';
+import { openEngine, piDriver, readDelivery, sessionId, type SessionId } from './legacy/index.js';
 
 interface RequestBody {
   messages: { role: string; content: unknown }[];

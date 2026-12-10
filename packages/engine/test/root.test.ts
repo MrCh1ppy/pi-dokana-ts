@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { appendFileSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { test, type Mock } from 'node:test';
 import {
   createAgentSession,
   DefaultResourceLoader,
@@ -19,8 +19,8 @@ import {
   sessionId,
   type Delivery,
   type SessionId,
-} from '@dokana/engine';
-import { startEngine } from '../dist/core/durable.js';
+} from './legacy/index.js';
+import { startEngine } from './legacy/durable.js';
 import { createHistoryReader } from '../dist/pi/history.js';
 import { Journal } from '../dist/sqlite/journal.js';
 import { localModel } from './model.js';
@@ -429,7 +429,9 @@ for (const malformed of [true, false]) {
 
 await test('history caches exact bytes across awaits and projects siblings independently', async (t) => {
   const cwd = mkdtempSync(join(tmpdir(), 'history-projection-'));
-  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  t.after(() => {
+    rmSync(cwd, { recursive: true, force: true });
+  });
   const file = join(cwd, 'history.jsonl');
   const readHistory = createHistoryReader();
   const pi = sessionId('root');
@@ -453,7 +455,7 @@ await test('history caches exact bytes across awaits and projects siblings indep
   assert.ok(parsed);
   await Promise.resolve();
   const parse = t.mock.method(JSON, 'parse');
-  const decode = t.mock.method(Buffer.prototype, 'toString');
+  const decode = t.mock.method(Buffer.prototype, 'toString') as Mock<Buffer['toString']>;
   const hit = readHistory(file);
   const decodes = decode.mock.callCount();
   decode.mock.restore();

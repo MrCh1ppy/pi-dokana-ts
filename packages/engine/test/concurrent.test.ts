@@ -5,8 +5,8 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { defineTool } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
-import { openEngine, piDriver, sessionId, type SessionId } from '@dokana/engine';
-import type { Delivery } from '@dokana/engine';
+import { openEngine, piDriver, sessionId, type SessionId } from './legacy/index.js';
+import type { Delivery } from './legacy/index.js';
 import { localModel } from './model.js';
 
 await test('three Pi sessions interleave tools; the next model payload consumes B then C once', async (t) => {

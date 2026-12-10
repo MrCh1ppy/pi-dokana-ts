@@ -1,21 +1,6 @@
-import { access } from 'node:fs/promises';
 import { Type } from 'typebox';
-import {
-  createAgentSession,
-  defineTool,
-  SessionManager,
-  SettingsManager,
-} from '@earendil-works/pi-coding-agent';
-import type { CreateAgentSessionOptions, ToolDefinition } from '@earendil-works/pi-coding-agent';
-import {
-  sessionId,
-  type Actor,
-  type Controls,
-  type OpenInstance,
-  type SessionId,
-} from '../core/engine.js';
-import { agentMessage, readDelivery } from '../core/mail.js';
-import { childResourceLoader } from './child-resources.js';
+import { defineTool } from '@earendil-works/pi-coding-agent';
+import { sessionId, type SessionId } from '../core/engine.js';
 
 export interface ToolPolicy {
   spawnProfiles: readonly string[];
@@ -23,8 +8,14 @@ export interface ToolPolicy {
   stopChildren: boolean;
 }
 
+interface ToolControls {
+  spawn(profile: string, message: string, callId: string): SessionId | Promise<SessionId>;
+  send(to: SessionId, text: string, callId: string): Promise<void>;
+  stop(child: SessionId, callId: string): Promise<void>;
+}
+
 export function agentTools(
-  controls: Controls,
+  controls: ToolControls,
   policy: ToolPolicy,
   parent?: SessionId,
   checkCall?: (id: string) => void,
@@ -39,11 +30,11 @@ export function agentTools(
             label: 'Delegate',
             description: `Delegate to a direct child: ${policy.spawnProfiles.join(', ')}. Returns its address.`,
             parameters: Type.Object({ profile: Type.String(), message: Type.String() }),
-            execute: (id, { profile, message }) => {
+            execute: async (id, { profile, message }) => {
               checkCall?.(id);
               if (!policy.spawnProfiles.includes(profile))
                 throw new Error('Forbidden child profile');
-              return Promise.resolve(result(controls.spawn(profile, message)));
+              return result(await controls.spawn(profile, message, id));
             },
           }),
         ]),
@@ -59,7 +50,7 @@ export function agentTools(
               checkCall?.(id);
               if (!policy.sendMessageTo.includes(target === parent ? 'parent' : 'child'))
                 throw new Error('Forbidden recipient');
-              await controls.send(sessionId(target), content);
+              await controls.send(sessionId(target), content, id);
               return result('Submitted');
             },
           }),
@@ -74,122 +65,10 @@ export function agentTools(
             parameters: Type.Object({ target: Type.String() }),
             execute: async (id, { target }) => {
               checkCall?.(id);
-              await controls.stop(sessionId(target));
+              await controls.stop(sessionId(target), id);
               return result('Stopped');
             },
           }),
         ]),
   ];
-}
-
-export function piDriver(
-  options: Pick<CreateAgentSessionOptions, 'model' | 'modelRuntime'> & {
-    cwd: string;
-    agentDir: string;
-    sessionDir: string;
-    onEvent?: (actor: SessionId, type: string, name?: string, callId?: string) => void;
-    configure?: (actor: Actor) => Pick<CreateAgentSessionOptions, 'model' | 'thinkingLevel'> & {
-      prompt?: string;
-      tools?: ToolDefinition[];
-      builtinTools?: readonly string[];
-      policy?: ToolPolicy;
-    };
-  },
-): OpenInstance {
-  return async (actor, controls, events) => {
-    const { cwd, sessionDir } = options;
-    const config = options.configure?.(actor);
-    if (actor.history) await access(actor.history); // SessionManager.open can create a missing file.
-    const manager = actor.history
-      ? SessionManager.open(actor.history, sessionDir, cwd)
-      : SessionManager.create(cwd, sessionDir);
-    const history = manager.getSessionFile();
-    if (!history) throw new Error('Missing Pi session path');
-    const settingsManager = SettingsManager.inMemory({ steeringMode: 'all' });
-    const resourceLoader = childResourceLoader(
-      `Your address is ${actor.id}. Your final answer goes to your parent ${actor.parent}.\n${config?.prompt ?? ''}`,
-    );
-    const customTools = [
-      ...agentTools(
-        controls,
-        config?.policy ?? { spawnProfiles: [], sendMessageTo: [], stopChildren: false },
-        actor.parent,
-      ),
-      ...(config?.tools ?? []),
-    ];
-    if (new Set(customTools.map((t) => t.name)).size !== customTools.length)
-      throw new Error('Duplicate tool');
-    const { session } = await createAgentSession({
-      ...options,
-      ...config,
-      sessionManager: manager,
-      resourceLoader,
-      settingsManager,
-      customTools,
-      tools: [...customTools.map((tool) => tool.name), ...(config?.builtinTools ?? [])],
-    });
-    let body: string | undefined;
-    const unsubscribe = session.subscribe((event) => {
-      if (event.type === 'tool_execution_start' || event.type === 'tool_execution_end')
-        options.onEvent?.(actor.id, event.type, event.toolName, event.toolCallId);
-      if (event.type === 'agent_start' || event.type === 'agent_settled')
-        options.onEvent?.(actor.id, event.type);
-      if (event.type === 'message_start' && event.message.role === 'custom') {
-        const m = readDelivery(event.message);
-        if (m?.to === actor.id) events.observed(m.id);
-      }
-      if (event.type === 'agent_start' || event.type === 'turn_start') body = undefined;
-      if (event.type === 'message_end' && event.message.role === 'assistant') {
-        body =
-          event.message.stopReason === 'stop'
-            ? event.message.content
-                .filter((block) => block.type === 'text')
-                .map((block) => block.text)
-                .join('')
-                .trim()
-            : undefined;
-      }
-      if (event.type === 'agent_settled') {
-        if (!event.aborted && !body)
-          events.error(new Error('Session settled without a final assistant text'));
-        events.settled(event.aborted ? undefined : body);
-        body = undefined;
-        void session.waitForIdle().then(
-          () => {
-            events.idle();
-          },
-          (error: unknown) => {
-            events.error(error);
-          },
-        );
-      }
-    });
-    return {
-      history,
-      position: () => ({
-        workspace: manager.getCwd(),
-        file: history,
-        pi: sessionId(manager.getSessionId()),
-        leaf: manager.getLeafId(),
-      }),
-      idle: () => session.isIdle,
-      submit(message) {
-        void session
-          .sendCustomMessage(agentMessage(message), { triggerTurn: true, deliverAs: 'steer' })
-          .catch((error: unknown) => {
-            events.error(error);
-            events.idle();
-          });
-        return Promise.resolve();
-      },
-      async close() {
-        unsubscribe();
-        try {
-          if (!session.isIdle) await session.abort();
-        } finally {
-          session.dispose();
-        }
-      },
-    };
-  };
 }

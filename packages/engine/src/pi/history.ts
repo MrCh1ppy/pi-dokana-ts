@@ -1,4 +1,12 @@
-import { readFileSync, realpathSync } from 'node:fs';
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  openSync,
+  readFileSync,
+  readSync,
+  realpathSync,
+} from 'node:fs';
 import type { ParsedHistory, ReadHistory } from '../core/history.js';
 import { readDelivery } from '../core/mail.js';
 interface Entry {
@@ -10,8 +18,29 @@ interface Entry {
   details?: { id?: unknown };
 }
 
-function indexEntries(lines: string[]) {
-  const entries = lines.map((line) => JSON.parse(line) as Entry);
+function indexEntries(lines: string[], strict: boolean) {
+  const entries = lines.map((line) => {
+    const value = JSON.parse(line) as unknown;
+    if (!value || typeof value !== 'object' || Array.isArray(value))
+      throw new Error('Invalid history entry');
+    const e = value as Entry;
+    if (
+      typeof e.id !== 'string' ||
+      !e.id ||
+      (e.parentId !== null && (typeof e.parentId !== 'string' || !e.parentId)) ||
+      typeof e.type !== 'string'
+    )
+      throw new Error('Invalid history entry');
+    return e;
+  });
+  if (strict) {
+    const preceding = new Set<string>();
+    for (const e of entries) {
+      if (!e.type || e.type === 'session' || (e.parentId !== null && !preceding.has(e.parentId)))
+        throw new Error('Invalid history ancestry');
+      preceding.add(e.id);
+    }
+  }
   const byId = new Map(entries.map((e) => [e.id, e]));
   if (byId.size !== entries.length) throw new Error('Duplicate history entry');
   const byMessage = new Map<string, Entry[]>();
@@ -22,11 +51,15 @@ function indexEntries(lines: string[]) {
     if (candidates) candidates.push(e);
     else byMessage.set(id, [e]);
   }
-  return { byId, byMessage, last: entries.at(-1)?.id ?? null };
+  const setupOnly = entries.every(
+    (e) => e.type === 'model_change' || e.type === 'thinking_level_change',
+  );
+  return { byId, byMessage, last: entries.at(-1)?.id ?? null, setupOnly };
 }
 
-function parse(bytes: Buffer) {
-  const lines = bytes.toString('utf8').trimEnd().split('\n');
+function parse(bytes: Buffer, strict = false) {
+  const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+  const lines = (strict ? text.slice(0, -1) : text.trimEnd()).split('\n');
   const header = JSON.parse(lines.shift() ?? '') as {
     type: string;
     id: string;
@@ -35,13 +68,14 @@ function parse(bytes: Buffer) {
   };
   const parsed = (() => {
     try {
-      return { index: indexEntries(lines) };
+      return { index: indexEntries(lines, strict) };
     } catch (error) {
       // Preserve the identity check's priority over errors in the entries.
       return { error };
     }
   })();
-  const snapshot: ParsedHistory = {
+  const snapshot: ParsedHistory & { setupOnly: boolean } = {
+    setupOnly: parsed.index?.setupOnly === true,
     project(pi, workspace, leaf) {
       if (
         header.type !== 'session' ||
@@ -113,4 +147,37 @@ export function createHistoryReader(): ReadHistory {
     if (cacheable) cached = { file, bytes, snapshot };
     return snapshot;
   };
+}
+
+/** A supplied extent is the writer's byte watermark, not the current size of the file.
+ * Do not even read bytes written after that watermark. Without an extent this is an
+ * offline inspection, suitable only for recovery or after a quiescence fence.
+ */
+export function readStableHistory(file: string, prefix?: number) {
+  if (prefix !== undefined && (!Number.isSafeInteger(prefix) || prefix <= 0))
+    throw new Error('Invalid Pi history prefix');
+  let fd: number;
+  try {
+    fd = openSync(file, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT' && prefix === undefined) return;
+    throw error;
+  }
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) throw new Error('Pi history is not a regular file');
+    const { size } = stat;
+    const length = prefix ?? size;
+    if (length > size) throw new Error('Pi history is shorter than the confirmed prefix');
+    const bytes = Buffer.allocUnsafe(length);
+    for (let used = 0; used < length; ) {
+      const n = readSync(fd, bytes, used, length - used, used);
+      if (!n) throw new Error('Pi history was truncated while reading');
+      used += n;
+    }
+    if (bytes.at(-1) !== 0x0a) throw new Error('Incomplete Pi JSONL prefix');
+    return { ...parse(bytes, true).snapshot, prefix: length };
+  } finally {
+    closeSync(fd);
+  }
 }

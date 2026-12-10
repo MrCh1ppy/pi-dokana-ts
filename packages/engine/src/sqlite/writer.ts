@@ -7,8 +7,11 @@ export function acquireWriter(path: string) {
     writer.close();
     throw error;
   }
+  let closed = false;
   const close = () => {
+    if (closed) return;
     writer.close();
+    closed = true;
     process.off('exit', close);
   };
   process.once('exit', close);

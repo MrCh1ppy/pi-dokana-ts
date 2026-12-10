@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { DefaultPackageManager, DefaultResourceLoader } from '@earendil-works/pi-coding-agent';
-import { messageId, piDriver, sessionId, type Instance } from '@dokana/engine';
+import { messageId, piDriver, sessionId, type Instance } from './legacy/index.js';
 import { childResourceLoader } from '../dist/pi/child-resources.js';
 import { localModel, type Payload } from './model.js';
 

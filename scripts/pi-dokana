@@ -1,27 +1,33 @@
 #!/bin/sh
-root=$HOME/.local/share/pi-dokana
-assets=$root/packages/extension/dist/agents
-node=$HOME/.local/bin/node-24.22.3
-pi=$root/node_modules/.bin/pi
 
-if [ ! -x "$node" ] || [ ! -x "$pi" ] || [ ! -r "$assets/default-root.json" ]; then
-    printf '%s\n' 'pi-dokana: expected Node 24.22.3 and the built Pi Dokana workspace.' >&2
+fail() {
+    printf 'pi-dokana: %s\n' "$1" >&2
     exit 1
+}
+
+node_version=v24.22.3
+node=$(command -v node) || node=
+if [ -z "$node" ] || [ "$("$node" --version 2>/dev/null)" != "$node_version" ]; then
+    node=${HOME:+$HOME/.local/bin/node-24.22.3}
+    if [ ! -x "$node" ] || [ "$("$node" --version 2>/dev/null)" != "$node_version" ]; then
+        fail 'Node 24.22.3 is required. Put it on PATH or install it at $HOME/.local/bin/node-24.22.3.'
+    fi
 fi
 
-# Hash the physical path; the sentinel preserves any trailing newlines in its name.
-workspace=$(pwd -P && printf .) || exit 1
-workspace=${workspace%.}
-workspace=${workspace%?}
-workspace_hash=$(printf '%s' "$workspace" | sha256sum) || exit 1
-workspace_hash=${workspace_hash%% *}
+# Anchor the dev build at the actual script, not at the caller's cwd or symlink directory.
+# A copied wrapper outside the checkout cannot locate that build; use the npm bin there.
+launcher=$0
+case $launcher in
+    */*) ;;
+    *) launcher=$(command -v "$launcher") || fail 'Cannot locate the development launcher.' ;;
+esac
+launcher=$(realpath -e -- "$launcher") || fail 'Cannot resolve the development launcher path.'
+case $launcher in
+    */scripts/pi-dokana) root=${launcher%/scripts/pi-dokana} ;;
+    *) fail 'Run the pi-dokana script from a built checkout (or a symlink to it), or use the installed npm bin.' ;;
+esac
+cli=$root/packages/extension/dist/cli.js
+[ -r "$cli" ] || fail "Standalone CLI not built at $cli. Run npm ci and npm run build in $root."
 
-PI_CODING_AGENT_DIR=$HOME/.pi/agent
-PI_DOKANA_AGENT_DIR=$PI_CODING_AGENT_DIR
-PI_DOKANA_ASSETS=$assets
-PI_DOKANA_CONFIG=$assets/default-root.json
-PI_CODING_AGENT_SESSION_DIR=$PI_CODING_AGENT_DIR/dokana-sessions/jester/$workspace_hash
-export PI_CODING_AGENT_DIR PI_DOKANA_AGENT_DIR PI_DOKANA_ASSETS PI_DOKANA_CONFIG PI_CODING_AGENT_SESSION_DIR
-unset PI_DOKANA_STATE_DIR
-
-exec "$node" "$pi" "$@"
+# Leave cwd, environment, resource selection and session defaults to the same CLI as the npm bin.
+exec "$node" "$cli" "$@"

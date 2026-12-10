@@ -11,8 +11,19 @@ export interface StoredActor extends Omit<Actor, 'parent'> {
   pi: SessionId | null;
   cursor: string | null;
   createdDuring: MessageId | null;
+  /** Explicit NEW initialization; absent on migrated/unproven unbound sessions. */
+  unboundNew?: true;
 }
-export interface Letter extends Delivery {
+export interface StoredAcceptance {
+  /** `null` without `acceptedNew` is legacy/unproven, not an empty branch. */
+  acceptedLeaf: string | null;
+  acceptedNew?: true;
+  /** Physical history at verification, absent on migrated and NEW-init letters. */
+  acceptedFile?: string;
+  acceptedPi?: SessionId;
+  acceptedPrefix?: number;
+}
+export interface Letter extends Delivery, StoredAcceptance {
   seq: number;
   kind: 'send' | 'result';
   trigger: MessageId | null;
@@ -20,7 +31,6 @@ export interface Letter extends Delivery {
   state: 'pending' | 'attempted' | 'context' | 'done' | 'needs_review' | 'abandoned';
   anchor: string | null;
   reason: string | null;
-  acceptedLeaf: string | null;
   attemptFile: string | null;
   attemptPi: SessionId | null;
   resultId: MessageId | null;

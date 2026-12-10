@@ -1,11 +1,15 @@
-"""Install the two packed workspaces and drive the installed interactive Pi CLI."""
+"""Drive the installed pi-dokana CLI with real PTY input and a loopback model."""
 
+from collections import Counter
+from contextlib import closing
+import errno
 import fcntl
 import http.server
 import json
 import os
 from pathlib import Path
 import pty
+import re
 import select
 import shutil
 import sqlite3
@@ -23,8 +27,12 @@ DIRECT = os.environ.get("DOKANA_TEST_DIRECT_ALFRED") == "1"
 ENTRY = "alfred" if DIRECT else "jester"
 CHILD = "explorer" if DIRECT else "alfred"
 REPORT = "EXPLORER-EVIDENCE" if DIRECT else "ALFRED-EVIDENCE"
+FORBIDDEN = "test forbidden profile"
+DELEGATE = "Authorized read-only investigation of evidence.txt via Alfred and Explorer"
+RESUME = "resume verification"
 JESTER_TOOLS = ["send_message", "spawn_agent", "stop_agent"]
 ALFRED_TOOLS = ["bash", "find", "ls", *JESTER_TOOLS]
+ANSI = re.compile(rb"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
 
 
 class Model(http.server.BaseHTTPRequestHandler):
@@ -40,13 +48,18 @@ class Model(http.server.BaseHTTPRequestHandler):
         names = sorted(t["function"]["name"] for t in body.get("tools", []))
         name, args, text = None, {}, None
         if ("You are Alfred" if DIRECT else "You are Jester") in prompt:
+            self.server.record(ENTRY)
             assert names == (ALFRED_TOOLS if DIRECT else JESTER_TOOLS), names
-            if "resume verification" in last:
+            if RESUME in last:
+                assert messages[-1]["role"] == "user"
+                self.server.record("resume")
                 assert any("HANDOFF-COMPLETE" in str(m["content"]) for m in messages[:-1])
                 text = "RESUME-VERIFIED"
             elif REPORT in last:
+                self.server.record("parent-result")
                 text = "HANDOFF-COMPLETE"
-            elif "test forbidden profile" in last:
+            elif FORBIDDEN in last:
+                assert messages[-1]["role"] == "user"
                 name, args = (
                     "spawn_agent",
                     {
@@ -55,15 +68,19 @@ class Model(http.server.BaseHTTPRequestHandler):
                     },
                 )
             elif "Forbidden child profile" in last:
+                assert messages[-1]["role"] == "tool"
+                self.server.record("denied")
                 text = "PROFILE-DENIED"
             elif messages[-1]["role"] == "tool" or "from @" in last:
                 text = f"Waiting for {CHILD}."
             else:
+                assert messages[-1]["role"] == "user" and DELEGATE in last, last
                 name, args = (
                     "spawn_agent",
                     {"profile": CHILD, "message": "Investigate evidence.txt read-only."},
                 )
         elif "You are Alfred" in prompt:
+            self.server.record("alfred")
             assert names == ALFRED_TOOLS, names
             if "EXPLORER-EVIDENCE" in last:
                 text = "ALFRED-EVIDENCE"
@@ -84,6 +101,7 @@ class Model(http.server.BaseHTTPRequestHandler):
             ], (prompt, names)
             if messages[-1]["role"] == "tool":
                 assert "loopback fixture" in last
+                self.server.record("read-evidence")
                 text = "EXPLORER-EVIDENCE"
             else:
                 name, args = "read", {"path": "evidence.txt"}
@@ -125,15 +143,28 @@ class Model(http.server.BaseHTTPRequestHandler):
 
 
 class Terminal:
-    def __init__(self, cmd, cwd, env, server):
+    def __init__(self, cmd, cwd, env, server, exit_status=0):
         self.server = server
+        self.exit_status = exit_status
         self.fd, slave = pty.openpty()
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 45, 160, 0, 0))
-        self.process = subprocess.Popen(
-            cmd, cwd=cwd, env=env, stdin=slave, stdout=slave, stderr=slave, start_new_session=True
-        )
-        os.close(slave)
+        try:
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 45, 160, 0, 0))
+            self.process = subprocess.Popen(
+                cmd,
+                cwd=cwd,
+                env=env,
+                stdin=slave,
+                stdout=slave,
+                stderr=slave,
+                start_new_session=True,
+            )
+        except BaseException:
+            os.close(self.fd)
+            raise
+        finally:
+            os.close(slave)
         self.output = b""
+        self.waited = False
 
     def readable(self, fds, timeout):
         ready = select.select([*fds, self.server.errors], [], [], timeout)[0]
@@ -141,42 +172,51 @@ class Terminal:
             raise self.server.error
         return ready
 
+    def read(self):
+        try:
+            output = os.read(self.fd, 65536)
+        except OSError as error:
+            if error.errno != errno.EIO:  # Linux PTY reports EOF as EIO.
+                raise
+            return False
+        self.output += output
+        return bool(output)
+
     def expect(self, token):
         end = time.monotonic() + 25
-        while token.encode() not in self.output:
+        while True:
+            text = ANSI.sub(b"", self.output)
+            if token.encode() in text:
+                previous, self.output = text.split(token.encode(), 1)
+                return previous.decode(errors="replace")
             timeout = end - time.monotonic()
-            if timeout <= 0 or not self.readable([self.fd], timeout):
-                raise AssertionError((token, self.output[-5000:]))
-            self.output += os.read(self.fd, 65536)
-        self.output = self.output.split(token.encode(), 1)[1]
+            if timeout <= 0 or not self.readable([self.fd], timeout) or not self.read():
+                raise AssertionError((token, self.process.poll(), text[-5000:]))
 
     def enter(self, text):
         os.write(self.fd, text.encode() + b"\r")
 
-    def bound(self, pipe):
-        end = time.monotonic() + 15
-        while time.monotonic() < end:
-            readable = self.readable([pipe, self.fd], max(0, end - time.monotonic()))
-            if pipe in readable:
-                return json.loads(os.read(pipe, 4096))["data"]
-            if self.fd in readable:
-                self.output += os.read(self.fd, 65536)
-        raise AssertionError(("Missing native navigation event", self.output[-4000:]))
+    def wait(self):
+        end = time.monotonic() + 10
+        while self.process.poll() is None:
+            timeout = end - time.monotonic()
+            if timeout <= 0:
+                raise AssertionError(("PTY did not exit", self.output[-5000:]))
+            if self.readable([self.fd], timeout) and not self.read():
+                break
+        code = self.process.wait(timeout=max(0, end - time.monotonic()))
+        assert code == self.exit_status, (code, self.exit_status, self.output[-5000:])
+        self.waited = True
 
-    def close(self):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, *_):
         try:
-            if sys.exc_info()[1] is not None:
-                # Do not mask the original failure with a second /quit timeout.
-                return
-            self.enter("/quit")
-            end = time.monotonic() + 10
-            while self.process.poll() is None and time.monotonic() < end:
-                if select.select([self.fd], [], [], max(0, end - time.monotonic()))[0]:
-                    try:
-                        self.output += os.read(self.fd, 65536)
-                    except OSError:
-                        break
-            assert self.process.wait(timeout=10) == 0
+            if exc_type is None and not self.waited:
+                assert self.process.poll() is None, ("Unexpected PTY exit", self.output[-5000:])
+                self.enter("/quit")
+                self.wait()
         finally:
             self.process.kill()
             self.process.wait()
@@ -184,31 +224,46 @@ class Terminal:
 
 
 class ModelServer(http.server.ThreadingHTTPServer):
+    daemon_threads = False
+
+    def __init__(self):
+        super().__init__(("127.0.0.1", 0), Model)
+        self.errors, self.signal = os.pipe()
+        self.counts = Counter()
+        self.lock = threading.Lock()
+        self.thread = threading.Thread(target=self.serve_forever, args=(0.05,), daemon=True)
+        self.thread.start()
+
+    def record(self, key):
+        with self.lock:
+            self.counts[key] += 1
+
     def handle_error(self, request, client_address):
         self.error = sys.exc_info()[1]
         os.write(self.signal, b"!")
 
+    def __exit__(self, *_):
+        self.shutdown()
+        self.thread.join()
+        self.server_close()
+        os.close(self.errors)
+        os.close(self.signal)
 
-def main(base):
-    app, cwd, agent, home = (base / name for name in ("app", "workspace", "agent", "home"))
-    for directory in (app, cwd, agent, home):
-        directory.mkdir()
-    env = {
-        "HOME": str(home),
-        "PATH": os.environ["PATH"],
-        "TERM": "xterm-256color",
-        "LANG": "C.UTF-8",
-        "PI_OFFLINE": "1",
-        "PI_CODING_AGENT_DIR": str(agent),
-        "PI_DOKANA_AGENT_DIR": str(agent),
-        "PI_DOKANA_STATE_DIR": str(base / "state"),
-    }
-    print("Pack production workspaces and install both artifacts with stock Pi", flush=True)
+
+def install(app, env):
+    # Build artifacts must already exist. Only npm's temporary install/cache are writable.
+    cache = app.parent / "npm-cache"
+    seed = os.environ.get("DOKANA_NPM_CACHE")
+    if seed:
+        shutil.copytree(Path(seed) / "_cacache", cache / "_cacache")
+    env["NPM_CONFIG_CACHE"] = str(cache)
+    print("Pack and install the production workspaces in isolation", flush=True)
     for workspace in ("engine", "extension"):
         subprocess.run(
             [
                 "npm",
                 "pack",
+                "--ignore-scripts",
                 "--silent",
                 "--workspace",
                 "@dokana/" + workspace,
@@ -220,7 +275,8 @@ def main(base):
             check=True,
         )
     (app / "package.json").write_text('{"private":true,"type":"module"}')
-    cache = os.environ.get("DOKANA_NPM_CACHE")
+    tarballs = sorted(app.glob("*.tgz"))
+    assert len(tarballs) == 2, tarballs
     npm = [
         "npm",
         "install",
@@ -229,42 +285,156 @@ def main(base):
         "--no-fund",
         "--registry=https://registry.npmjs.org",
     ]
-    if cache:
-        npm += ["--cache", cache, "--offline"]
-    subprocess.run(
-        npm + ["@earendil-works/pi-coding-agent@1.9.0", *map(str, app.glob("*.tgz"))],
-        env=env,
-        cwd=app,
-        check=True,
-    )
-    subprocess.run(["npm", "ls", "@earendil-works/pi-coding-agent"], env=env, cwd=app, check=True)
+    if seed:
+        npm.append("--offline")
+    subprocess.run(npm + list(map(str, tarballs)), env=env, cwd=app, check=True)
     extension = app / "node_modules/@dokana/extension"
-    bundled = extension / "dist/agents"
-    assert (bundled / "catalog.json").is_file() and not extension.is_symlink()
-    server = ModelServer(("127.0.0.1", 0), Model)
-    server.errors, server.signal = os.pipe()
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    (agent / "models.json").write_text(
-        json.dumps(
-            {
-                "providers": {
-                    "local": {
-                        "api": "openai-completions",
-                        "apiKey": "fixture",
-                        "baseUrl": f"http://127.0.0.1:{server.server_port}/v1",
-                        "models": [{"id": "fixture"}],
-                    }
-                }
-            }
-        )
+    engine = app / "node_modules/@dokana/engine"
+    executable = app / "node_modules/.bin/pi-dokana"
+    assert not extension.is_symlink() and not engine.is_symlink()
+    assert executable.resolve(strict=True).is_relative_to(extension)
+    return executable, extension / "dist/agents"
+
+
+def read_jsonl(file):
+    return [json.loads(line) for line in file.read_text().splitlines()]
+
+
+def user_inputs(entries):
+    for entry in entries:
+        message = entry.get("message", {})
+        if message.get("role") == "user":
+            content = message["content"]
+            yield (
+                content
+                if isinstance(content, str)
+                else "".join(block["text"] for block in content if block["type"] == "text")
+            )
+
+
+def root_result(entries):
+    replies = [
+        e
+        for e in entries
+        if e["type"] == "custom_message"
+        and e["customType"] == "dokana"
+        and e["details"]["text"] == REPORT
+    ]
+    assert len(replies) == 1 and replies[0]["display"], replies
+    return replies[0]["details"]
+
+
+def assert_persistence(session, state, cwd):
+    entries = read_jsonl(session)
+    assert entries[0]["type"] == "session", entries[0]
+    root = entries[0]["id"]
+    assert list(user_inputs(entries)) == [FORBIDDEN, DELEGATE, RESUME]
+    result = root_result(entries)
+    assert result["to"] == root, result
+    paths = list(state.rglob("*.sqlite"))
+    assert len(paths) == 1, paths
+    uri = paths[0].as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        assert db.execute("select workspace,root,file,branch from scope").fetchall() == [
+            (str(cwd), root, str(session), None)
+        ]
+        actors = db.execute(
+            "select id,parent,profile,history from sessions where parent is not null"
+        ).fetchall()
+        assert sorted(actor[2] for actor in actors) == (
+            ["explorer"] if DIRECT else ["alfred", "explorer"]
+        ), actors
+        by_role = {profile: (actor, parent, history) for actor, parent, profile, history in actors}
+        assert by_role[CHILD][:2] == (result["from"], root), by_role
+        if not DIRECT:
+            assert by_role["explorer"][1] == by_role["alfred"][0], by_role
+        assert db.execute("select count(*) from messages where state!='done'").fetchone() == (0,)
+        assert db.execute(
+            'select "from","to",text,kind,state from messages where id=?', (result["id"],)
+        ).fetchone() == (result["from"], root, REPORT, "result", "done")
+        for _, _, history in by_role.values():
+            child = read_jsonl(Path(history))
+            assert not list(user_inputs(child)), history
+    print(f"Same root JSONL: one displayed {CHILD} result, committed alongside its child history.")
+
+
+def inspect_idle(term):
+    end = time.monotonic() + 25
+    while time.monotonic() < end:
+        term.enter("/inspect")
+        view = term.expect("[inspect-end]")
+        summary = re.search(r"\[inspect\] sessions=(\d+) messages=(\d+) busy=(\d+)", view)
+        assert summary, view
+        if summary[3] == "0":
+            return int(summary[1]), view
+        time.sleep(0.025)
+    raise AssertionError("Session did not settle")
+
+
+def exercise(cmd, cwd, env, server, session):
+    print(f"Start installed PTY ({ENTRY})", flush=True)
+    with Terminal(cmd, cwd, env, server) as term:
+        term.expect(f"Dokana ready: {ENTRY}")
+        initial_bytes = session.read_bytes()
+        with Terminal(cmd, cwd, env, server, exit_status=1) as contender:
+            contender.expect("database is locked")
+            contender.wait()
+        assert session.read_bytes() == initial_bytes, "The contender altered root history"
+        term.enter(FORBIDDEN)
+        term.expect("PROFILE-DENIED")
+        actors, _ = inspect_idle(term)
+        assert actors == 1, "The denied profile created an agent"
+        term.enter(DELEGATE)
+        term.expect("HANDOFF-COMPLETE")
+        actors, view = inspect_idle(term)
+        assert actors == (2 if DIRECT else 3), view
+        initial = read_jsonl(session)
+        original = initial[0]["id"]
+        report = root_result(initial)
+        assert any(
+            line.startswith(f"[mail] {report['id']} state=done kind=result ")
+            and f"from={report['from']} to={original}" in line
+            and f"text={json.dumps(REPORT)}" in line
+            for line in view.splitlines()
+        ), view
+        term.enter(f"/select {report['from']}")
+        term.expect(f"[selected] {report['from']}")
+        term.expect(REPORT)
+        term.enter("/select root")
+        term.expect(f"[selected] {original}")
+
+    print("Resume the same installed CLI session", flush=True)
+    with Terminal(cmd, cwd, env, server) as term:
+        term.expect(f"Dokana ready: {ENTRY} root={original}")
+        term.enter(RESUME)
+        term.expect("RESUME-VERIFIED")
+        inspect_idle(term)
+    assert read_jsonl(session)[0]["id"] == original
+    assert root_result(read_jsonl(session))["id"] == report["id"]
+
+
+def main(base):
+    app, cwd, agent, home, state = (
+        base / name for name in ("app", "workspace", "agent", "home", "state")
     )
-    (cwd / "evidence.txt").write_text("loopback fixture")
-    probe = app / "test-probe.js"
-    shutil.copy(ROOT / "packages/extension/.test-dist/tui-probe.js", probe)
-    fifo = base / "bindings"
-    os.mkfifo(fifo)
-    pipe = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
-    env.update(DOKANA_TEST_ROOT=str(base / "root.jsonl"), DOKANA_TEST_EVENTS=str(fifo))
+    for directory in (app, cwd, agent, home):
+        directory.mkdir()
+    env = {
+        "HOME": str(home),
+        "PATH": os.environ["PATH"],
+        "TERM": "xterm-256color",
+        "LANG": "C.UTF-8",
+        "NPM_CONFIG_USERCONFIG": str(base / "user.npmrc"),
+        "NPM_CONFIG_GLOBALCONFIG": str(base / "global.npmrc"),
+        "PI_OFFLINE": "1",
+        "PI_CODING_AGENT_DIR": str(agent),
+        "PI_DOKANA_STATE_DIR": str(state),
+    }
+    executable, bundled = install(app, env)
+    help_text = subprocess.run(
+        [str(executable), "--help"], cwd=cwd, env=env, check=True, capture_output=True, text=True
+    ).stdout
+    assert "Usage: pi-dokana [--session FILE" in help_text and "/inspect" in help_text, help_text
     # Keep the installed prompts, root selection and permissions; use only the loopback model.
     assets = base / "fixture-assets"
     shutil.copytree(bundled, assets)
@@ -276,108 +446,41 @@ def main(base):
     catalog.write_text(json.dumps(config))
     env["PI_DOKANA_ASSETS"] = str(assets)
     if DIRECT:
-        env["PI_DOKANA_CONFIG"] = str(bundled / "direct-alfred.json")
-    settings = {
-        "packages": [str(extension)],
-        "defaultProvider": "local",
-        "defaultModel": "fixture",
-        "defaultThinkingLevel": "off",
-        "quietStartup": True,
-        "defaultProjectTrust": "always",
-    }
-    cmd = [
-        str(app / "node_modules/.bin/pi"),
-        "--offline",
-        "-e",
-        str(probe),
-        "--session",
-        str(base / "root.jsonl"),
-    ]
-    for phase in ("default", "delegate", "resume"):
-        if phase != "default":
-            settings["steeringMode"] = "all"
-        (agent / "settings.json").write_text(json.dumps(settings))
-        print("Starting PTY phase:", phase, flush=True)
-        term = Terminal(cmd, cwd, env, server)
-        try:
-            if phase == "default":
-                term.expect("Set steeringMode: all")
-            else:
-                initial = term.bound(pipe)
-                assert initial["profile"] == ENTRY and initial["branch"] is None
-                term.expect("Dokana ready" if phase == "delegate" else "HANDOFF-COMPLETE")
-                if phase == "delegate":
-                    original = initial["root"]
-                    contender = Terminal(cmd, cwd, env, server)
-                    try:
-                        contender.expect("database is locked")
-                    finally:
-                        contender.close()
-                    # No setup command: the active binding permits delegation subject to role policy.
-                    term.enter("test forbidden profile")
-                    term.expect("PROFILE-DENIED")
-                    term.enter(
-                        "Authorized read-only investigation of evidence.txt via Alfred and Explorer"
-                    )
-                    term.expect(REPORT)
-                    term.expect("HANDOFF-COMPLETE")
-                else:
-                    assert initial["root"] == original
-                    term.enter("resume verification")
-                    term.expect("RESUME-VERIFIED")
-                    for nav in ("reload", "fork", "new", "switch", "tree", "reload"):
-                        term.enter("/fixture-nav " + nav)
-                        binding = term.bound(pipe)
-                        assert binding["profile"] == ENTRY
-                        if nav in ("fork", "new"):
-                            assert binding["root"] != original
-                        else:
-                            assert binding["root"] == original
-                        if nav == "tree":
-                            assert binding["branch"] is not None
-                            branch = binding["branch"]
-                        elif nav == "reload" and "branch" in locals():
-                            assert binding["branch"] == branch
-                        print("Native", nav, "binding", binding, flush=True)
-            print("PTY", phase, "passed; pid", term.process.pid, flush=True)
-        finally:
-            term.close()
-    entries = [json.loads(line) for line in (base / "root.jsonl").read_text().splitlines()]
-    replies = [
-        e
-        for e in entries
-        if e["type"] == "custom_message"
-        and e["customType"] == "dokana"
-        and e["details"]["text"] == REPORT
-    ]
-    assert len(replies) == 1 and replies[0]["display"]
-    for path in (base / "state").glob("*.sqlite"):
-        with sqlite3.connect(path) as db:
-            scope = db.execute("select root,branch from scope").fetchone()
-            sessions = db.execute(
-                "select profile,history from sessions where parent is not null"
-            ).fetchall()
-            if scope == (original, None):
-                assert sorted(p for p, _ in sessions) == (
-                    ["explorer"] if DIRECT else ["alfred", "explorer"]
-                )
-                assert db.execute(
-                    "select count(*) from messages where state!='done'"
-                ).fetchone() == (0,)
-                for _, history in sessions:
-                    child = [json.loads(line) for line in Path(history).read_text().splitlines()]
-                    assert not any(e.get("message", {}).get("role") == "user" for e in child)
-            else:
-                assert not sessions
-    print(
-        f"Root JSONL: one displayed {CHILD} conclusion; resumed same file. No provider credentials used."
+        env["PI_DOKANA_CONFIG"] = str(assets / "direct-alfred.json")
+    (agent / "settings.json").write_text(
+        json.dumps(
+            {
+                "defaultProvider": "local",
+                "defaultModel": "fixture",
+                "defaultThinkingLevel": "off",
+            }
+        )
     )
-    server.shutdown()
-    os.close(server.errors)
-    os.close(server.signal)
-    os.close(pipe)
+    (cwd / "evidence.txt").write_text("loopback fixture")
+    session = base / "root.jsonl"
+    cmd = [str(executable), "--session", str(session)]
+    with ModelServer() as server:
+        (agent / "models.json").write_text(
+            json.dumps(
+                {
+                    "providers": {
+                        "local": {
+                            "api": "openai-completions",
+                            "apiKey": "fixture",
+                            "baseUrl": f"http://127.0.0.1:{server.server_port}/v1",
+                            "models": [{"id": "fixture"}],
+                        }
+                    }
+                }
+            )
+        )
+        exercise(cmd, cwd, env, server, session)
+        for key in ("denied", "read-evidence", "parent-result", "resume"):
+            assert server.counts[key] == 1, server.counts
+    assert_persistence(session, state, cwd)
+    print("Installed PTY passed using only the loopback model.")
 
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="dokana-pty-") as temp:
-        main(Path(temp))
+        main(Path(temp).resolve())

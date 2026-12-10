@@ -3,8 +3,8 @@ import { appendFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { defineTool, ModelRuntime, SessionManager } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
-import { agentMessage, openEngine, piDriver, sessionId } from '@dokana/engine';
-import type { Delivery } from '@dokana/engine';
+import { agentMessage, openEngine, piDriver, sessionId } from './legacy/index.js';
+import type { Delivery } from './legacy/index.js';
 
 const [, , dir, mode] = process.argv;
 assert.ok(dir && mode);

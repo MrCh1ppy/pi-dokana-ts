@@ -3,7 +3,14 @@ import { DatabaseSync } from 'node:sqlite';
 import type { SQLOutputValue } from 'node:sqlite';
 import { messageId, sessionId } from '../core/engine.js';
 import type { Delivery, MessageId, SessionId } from '../core/engine.js';
-import type { Store, Identity, Letter, StoredActor, Change } from '../core/store.js';
+import type {
+  Store,
+  Identity,
+  Letter,
+  StoredActor,
+  StoredAcceptance,
+  Change,
+} from '../core/store.js';
 import type { Position } from '../core/history.js';
 function optionalMessage(value: unknown) {
   return value === null ? null : messageId(value);
@@ -35,11 +42,17 @@ function letter(row: Record<string, SQLOutputValue>): Letter {
     resultId: optionalMessage(row['resultId']),
     anchor: nullable('anchor'),
     acceptedLeaf: nullable('acceptedLeaf'),
+    ...(row['acceptedNew'] === 1 ? { acceptedNew: true } : {}),
+    ...(typeof row['acceptedFile'] === 'string' ? { acceptedFile: row['acceptedFile'] } : {}),
+    ...(typeof row['acceptedPi'] === 'string' ? { acceptedPi: sessionId(row['acceptedPi']) } : {}),
+    ...(typeof row['acceptedPrefix'] === 'number' ? { acceptedPrefix: row['acceptedPrefix'] } : {}),
     reason: nullable('reason'),
     attemptFile: nullable('attemptFile'),
     attemptPi: row['attemptPi'] === null ? null : sessionId(row['attemptPi']),
   };
 }
+
+export class UncertainJournalError extends Error {}
 
 export class Journal implements Store {
   private readonly db: DatabaseSync;
@@ -49,6 +62,8 @@ export class Journal implements Store {
     identity: Identity,
     private readonly acceptedLeaf: (to: SessionId) => string | null,
     private readonly publish: (event: Change) => void,
+    private readonly initialEvidence = false,
+    verify?: (root: StoredActor) => void,
   ) {
     this.db = new DatabaseSync(path);
     try {
@@ -75,7 +90,12 @@ export class Journal implements Store {
           this.db
             .prepare('INSERT INTO sessions(id,history,pi,cursor) VALUES(?,?,?,?)')
             .run(identity.root, identity.file, identity.root, identity.branch);
-        } else if (version !== 1 && version !== 2 && version !== 3)
+        } else if (
+          version !== 1 &&
+          version !== 2 &&
+          version !== 3 &&
+          !(initialEvidence && version === 4)
+        )
           throw new Error('Unsupported engine database version');
         if (
           !this.db
@@ -91,8 +111,16 @@ export class Journal implements Store {
            PRAGMA user_version=2`);
         // Older schemas cannot prove where the root was at acceptance. Do not
         // manufacture that evidence from an attempt made at a later leaf.
-        if (version !== 3)
+        if (version === 0 || version === 1 || version === 2)
           this.db.exec('ALTER TABLE messages ADD COLUMN acceptedLeaf TEXT; PRAGMA user_version=3');
+        if (initialEvidence && version !== 4)
+          this.db.exec(`ALTER TABLE sessions ADD COLUMN unboundNew INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE messages ADD COLUMN acceptedNew INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE messages ADD COLUMN acceptedFile TEXT; ALTER TABLE messages ADD COLUMN acceptedPi TEXT;
+            ALTER TABLE messages ADD COLUMN acceptedPrefix INTEGER; PRAGMA user_version=4`);
+        const root = this.actor(identity.root);
+        if (!root) throw new Error('Missing root session');
+        verify?.(root);
       });
     } catch (error) {
       this.db.close();
@@ -100,6 +128,7 @@ export class Journal implements Store {
     }
   }
   tx<T>(action: () => T): T {
+    if (this.transactionEvents) return action();
     this.db.exec('BEGIN EXCLUSIVE');
     const events: Change[] = [];
     this.transactionEvents = events;
@@ -108,7 +137,13 @@ export class Journal implements Store {
       value = action();
       this.db.exec('COMMIT');
     } catch (error) {
-      this.db.exec('ROLLBACK');
+      try {
+        this.db.exec('ROLLBACK');
+      } catch (rollback) {
+        throw new UncertainJournalError('SQLite rollback not confirmed', {
+          cause: new AggregateError([error, rollback]),
+        });
+      }
       throw error;
     } finally {
       delete this.transactionEvents;
@@ -130,6 +165,7 @@ export class Journal implements Store {
     this.db
       .prepare('INSERT INTO sessions(id,parent,profile,createdDuring) VALUES(?,?,?,?)')
       .run(child, parent, profile, trigger);
+    if (this.initialEvidence) this.markNew(child);
     this.emit({ type: 'session', sessionId: child, state: 'created' });
   }
   descendants(child: SessionId) {
@@ -176,12 +212,16 @@ export class Journal implements Store {
       .prepare('UPDATE sessions SET history=?,pi=? WHERE id=?')
       .run(pos?.file ?? null, pos?.pi ?? null, id);
   }
+  markNew(id: SessionId) {
+    this.db.prepare('UPDATE sessions SET unboundNew=1 WHERE id=? AND history IS NULL').run(id);
+  }
   attempt(m: Letter, pos: Position) {
-    this.db
+    const row = this.db
       .prepare(
-        "UPDATE messages SET state='attempted',anchor=?,attemptFile=?,attemptPi=? WHERE id=?",
+        "UPDATE messages SET state='attempted',anchor=?,attemptFile=?,attemptPi=? WHERE id=? AND state='pending' RETURNING id",
       )
-      .run(pos.leaf, pos.file, pos.pi, m.id);
+      .get(pos.leaf, pos.file, pos.pi, m.id);
+    if (!row) throw new Error('Message is not pending');
     this.changed(m.id, m.to, 'attempted');
   }
   abandon(m: Letter, reason: string) {
@@ -198,6 +238,7 @@ export class Journal implements Store {
       pi: row['pi'] === null ? null : sessionId(row['pi']),
       cursor: row['cursor'] as string | null,
       createdDuring: optionalMessage(row['createdDuring']),
+      ...(row['unboundNew'] === 1 && row['history'] === null ? { unboundNew: true } : {}),
     };
   }
   actors() {
@@ -212,6 +253,10 @@ export class Journal implements Store {
   }
   letters(): Letter[] {
     return this.db.prepare('SELECT * FROM messages ORDER BY seq').all().map(letter);
+  }
+  letter(id: MessageId) {
+    const row = this.db.prepare('SELECT * FROM messages WHERE id=?').get(id);
+    return row && letter(row);
   }
   inbox(id: SessionId): Letter[] {
     return this.db.prepare('SELECT * FROM messages WHERE "to"=? ORDER BY seq').all(id).map(letter);
@@ -232,13 +277,26 @@ export class Journal implements Store {
     kind: Letter['kind'],
     trigger: MessageId | null,
     retryOf: MessageId | null = null,
+    proof: StoredAcceptance = { acceptedLeaf: this.acceptedLeaf(to) },
   ) {
     const id = messageId(randomUUID());
     this.db
       .prepare(
         'INSERT INTO messages(id,"from","to",text,kind,trigger,retryOf,acceptedLeaf) VALUES(?,?,?,?,?,?,?,?)',
       )
-      .run(id, from, to, text, kind, trigger, retryOf, this.acceptedLeaf(to));
+      .run(id, from, to, text, kind, trigger, retryOf, proof.acceptedLeaf);
+    if (this.initialEvidence)
+      this.db
+        .prepare(
+          'UPDATE messages SET acceptedNew=?,acceptedFile=?,acceptedPi=?,acceptedPrefix=? WHERE id=?',
+        )
+        .run(
+          proof.acceptedNew ? 1 : 0,
+          proof.acceptedFile ?? null,
+          proof.acceptedPi ?? null,
+          proof.acceptedPrefix ?? null,
+          id,
+        );
     this.changed(id, to, 'pending');
     return id;
   }
@@ -248,25 +306,44 @@ export class Journal implements Store {
     body: string | undefined,
     cursor: string | null,
   ) {
+    this.complete(
+      actor,
+      ids,
+      cursor,
+      body ? null : 'No successful settlement',
+      body && actor.parent
+        ? { to: actor.parent, body, acceptedLeaf: this.acceptedLeaf(actor.parent) }
+        : undefined,
+    );
+  }
+  complete(
+    actor: StoredActor,
+    ids: readonly MessageId[],
+    cursor: string | null,
+    failure: string | null,
+    result?: StoredAcceptance & { to: SessionId; body: string },
+  ) {
     this.tx(() => {
       if (!ids.length) return;
       for (const id of ids) {
         const result = this.db
           .prepare(`UPDATE messages SET state=?,reason=? WHERE id=? AND "to"=? AND state='context'`)
-          .run(
-            body ? 'done' : 'needs_review',
-            body ? null : 'No successful settlement',
-            id,
-            actor.id,
-          );
+          .run(failure === null ? 'done' : 'needs_review', failure, id, actor.id);
         if (!result.changes) throw new Error('Settlement input mismatch');
-        this.changed(id, actor.id, body ? 'done' : 'needs_review');
+        this.changed(id, actor.id, failure === null ? 'done' : 'needs_review');
       }
       this.db.prepare('UPDATE sessions SET cursor=? WHERE id=?').run(cursor, actor.id);
-      if (body && actor.parent) {
-        const parent = this.db.prepare('SELECT stopped FROM sessions WHERE id=?').get(actor.parent);
-        if (parent?.['stopped']) throw new Error('Parent stopped');
-        const resultId = this.insert(actor.id, actor.parent, body, 'result', ids[0] ?? null);
+      if (result) {
+        if (this.actor(result.to)?.stopped !== false) throw new Error('Result recipient not live');
+        const resultId = this.insert(
+          actor.id,
+          result.to,
+          result.body,
+          'result',
+          ids[0] ?? null,
+          null,
+          result,
+        );
         for (const id of ids)
           this.db.prepare('UPDATE messages SET resultId=? WHERE id=?').run(resultId, id);
       }

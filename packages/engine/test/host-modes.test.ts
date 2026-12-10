@@ -10,7 +10,7 @@ import {
   SettingsManager,
 } from '@earendil-works/pi-coding-agent';
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
-import { agentMessage, readDelivery, sessionId, messageId } from '@dokana/engine';
+import { agentMessage, readDelivery, sessionId, messageId } from './legacy/index.js';
 import { localModel } from './model.js';
 
 for (const mode of ['default', 'all']) {

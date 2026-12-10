@@ -1,214 +1,188 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { test, type TestContext } from 'node:test';
-import { SettingsManager } from '@earendil-works/pi-coding-agent';
-import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
-import { agentMessage, messageId, sessionId } from '@dokana/engine';
-import type { Change, Delivery, Letter } from '@dokana/engine';
-import dokana from '@dokana/extension';
+import { PassThrough } from 'node:stream';
+import { test } from 'node:test';
+import { messageId, sessionId } from '@dokana/engine';
+import type { Dokana, DokanaEvent, DokanaInspection, Letter, StoredActor } from '@dokana/engine';
+import { runLineShell } from '../dist/line-shell.js';
 
-const root = sessionId('root');
-const child = sessionId('child');
+const root = sessionId('root-id');
+const child = sessionId('child-id');
+const mailId = messageId('review-id');
+const baseActor = { pi: null, cursor: null, createdDuring: null, stopped: false };
+const sessions: StoredActor[] = [
+  { ...baseActor, id: root, parent: null },
+  { ...baseActor, id: child, parent: root, profile: 'explorer' },
+];
+const mail: Letter = {
+  id: mailId,
+  seq: 1,
+  from: root,
+  to: child,
+  text: 'review this letter',
+  kind: 'send',
+  state: 'needs_review',
+  trigger: null,
+  retryOf: null,
+  anchor: null,
+  reason: 'uncertain action',
+  acceptedLeaf: null,
+  attemptFile: null,
+  attemptPi: null,
+  resultId: null,
+};
+const snapshot: DokanaInspection = {
+  engineEpoch: 'epoch',
+  sequence: 4,
+  sessions,
+  messages: [mail],
+  busy: [],
+  runs: [{ sessionId: child, generation: 7, text: 'initial tail' }],
+};
 
-function review(id: string, recipient = root): Extract<Change, { type: 'message' }> {
-  return { type: 'message', sessionId: recipient, messageId: messageId(id), state: 'needs_review' };
-}
+type Untagged<T> = T extends DokanaEvent ? Omit<T, 'sequence' | 'engineEpoch'> : never;
+type Change = Untagged<DokanaEvent>;
 
-function letter(event: ReturnType<typeof review>): Letter {
-  return {
-    id: event.messageId,
-    from: child,
-    to: event.sessionId,
-    text: 'mail',
-    seq: 1,
-    kind: 'send',
-    trigger: null,
-    retryOf: null,
-    state: event.state,
-    anchor: null,
-    reason: null,
-    acceptedLeaf: null,
-    attemptFile: null,
-    attemptPi: null,
-    resultId: null,
-  };
-}
-
-function fakeEngine(messages: Letter[] = [], recovery?: Change) {
-  let listener: ((event: Change) => void) | undefined;
-  const emit = (event: Change) => listener?.(event);
-  if (recovery) queueMicrotask(() => emit(recovery));
-  return {
-    emit,
+function fixture(overrides: Partial<Dokana> = {}) {
+  let subscribed: ((event: DokanaEvent) => void) | undefined;
+  const detach = test.mock.fn(() => {
+    subscribed = undefined;
+  });
+  const engine: Dokana = {
+    root,
     branch: null,
-    controls: { spawn: () => child, send: () => Promise.resolve(), stop: () => Promise.resolve() },
-    rootObserved: test.mock.fn((_message: Delivery) => undefined),
-    rootSettled: test.mock.fn((..._args: unknown[]) => undefined),
-    snapshot: test.mock.fn(() => ({ sessions: [], messages, busy: [] })),
-    decide: () => undefined,
+    inspect: () => Promise.resolve(snapshot),
+    prompt: () => Promise.resolve(),
+    interrupt: () => Promise.resolve(),
+    decide: () => Promise.resolve(undefined),
     close: () => Promise.resolve(),
-    subscribe(fn: (event: Change) => void) {
-      listener = fn;
-      return () => {
-        listener = undefined;
-      };
+    subscribe(fn) {
+      subscribed = fn;
+      return detach;
+    },
+    ...overrides,
+  };
+  const input = new PassThrough();
+  let output = '';
+  let errors = '';
+  const pending = new Map<string, () => void>();
+  const status = runLineShell(engine, 'jester', {
+    input,
+    write(text) {
+      output += text;
+      for (const [token, resolve] of pending)
+        if (output.includes(token)) {
+          pending.delete(token);
+          resolve();
+        }
+    },
+    error(text) {
+      errors += text;
+    },
+  });
+  return {
+    status,
+    detach,
+    output: () => output,
+    errors: () => errors,
+    done(token: string) {
+      if (output.includes(token)) return Promise.resolve();
+      return new Promise<void>((resolve) => {
+        pending.set(token, resolve);
+      });
+    },
+    enter(inputText: string) {
+      input.write(`${inputText}\n`);
+    },
+    emit(sequence: number, event: Change, engineEpoch = snapshot.engineEpoch) {
+      subscribed?.({ sequence, engineEpoch, ...event });
     },
   };
 }
 
-function harness(t: TestContext, makeEngine: () => ReturnType<typeof fakeEngine>, hasUI = true) {
-  const dir = mkdtempSync(join(tmpdir(), 'dokana-extension-'));
-  const originalEnv = process.env;
-  t.after(() => {
-    process.env = originalEnv;
-    rmSync(dir, { recursive: true, force: true });
-  });
-  process.env = {
-    ...originalEnv,
-    PI_CODING_AGENT_DIR: dir,
-    PI_DOKANA_AGENT_DIR: dir,
-    PI_DOKANA_STATE_DIR: dir,
-  };
-  delete process.env['PI_DOKANA_ASSETS'];
-  delete process.env['PI_DOKANA_CONFIG'];
-  t.mock.method(SettingsManager, 'create', () => SettingsManager.inMemory({ steeringMode: 'all' }));
-  type Handler = (event: object, ctx: ExtensionContext) => unknown;
-  const handlers = new Map<string, Handler>();
-  const warnings: string[] = [];
-  const published: unknown[] = [];
-  const pi = {
-    on: (name: string, handler: Handler) => handlers.set(name, handler),
-    registerTool: () => undefined,
-    registerCommand: () => undefined,
-    setActiveTools: () => undefined,
-    setModel: () => Promise.resolve(true),
-    setThinkingLevel: () => undefined,
-    events: { emit: (_channel: string, event: unknown) => published.push(event) },
-  } as unknown as ExtensionAPI;
-  const ctx = {
-    cwd: dir,
-    hasUI,
-    isProjectTrusted: () => true,
-    modelRegistry: { find: (provider: string, id: string) => ({ provider, id }) },
-    sessionManager: {
-      getSessionFile: () => join(dir, 'unused.jsonl'),
-      getSessionId: () => root,
-      getEntries: () => [],
-    },
-    ui: {
-      notify(text: string, type?: string) {
-        if (type === 'error') throw new Error(text);
-        if (type === 'warning') warnings.push(text);
-      },
-    },
-  } as unknown as ExtensionContext;
-  dokana(pi, makeEngine);
-  const dispatch = (type: string, payload = {}) => handlers.get(type)?.({ type, ...payload }, ctx);
-  return { dispatch, warnings, published };
-}
+await test(
+  'subscribe before inspect, use its watermark, and switch the viewed stream without changing the binding',
+  { timeout: 5_000 },
+  async () => {
+    const initial = Promise.withResolvers<DokanaInspection>();
+    const inspect = test.mock.fn(() => initial.promise);
+    const f = fixture({ inspect });
+    f.emit(4, { type: 'text', sessionId: child, generation: 7, text: 'duplicate' });
+    f.emit(5, { type: 'text', sessionId: child, generation: 7, text: ' + buffered' });
+    initial.resolve(snapshot);
+    await f.done('[selected] root-id');
+    f.emit(6, { type: 'text', sessionId: child, generation: 7, text: ' + live' });
+    f.emit(7, { type: 'text', sessionId: child, generation: 7, text: 'foreign' }, 'other');
+    assert.doesNotMatch(f.output(), /initial tail|buffered|\+ live/u);
+    f.enter('/select child-id');
+    await f.done('initial tail + buffered + live');
+    assert.doesNotMatch(f.output(), /duplicate|foreign/u);
+    f.emit(7, {
+      type: 'tool_start',
+      sessionId: root,
+      generation: 1,
+      name: 'hidden-tool',
+      callId: 'r',
+    });
+    f.emit(8, { type: 'tool_start', sessionId: child, generation: 7, name: 'read', callId: 'c' });
+    f.emit(9, { type: 'run_end', sessionId: child, generation: 7, outcome: 'success' });
+    f.emit(10, { type: 'text', sessionId: child, generation: 6, text: 'stale-run' });
+    assert.match(f.output(), /\[tool_start\] child-id read c/u);
+    assert.match(f.output(), /\[run-end child-id #7\] success/u);
+    assert.doesNotMatch(f.output(), /hidden-tool|stale-run/u);
+    f.emit(11, { type: 'run_start', sessionId: child, generation: 7 });
+    f.emit(12, { type: 'text', sessionId: child, generation: 7, text: 'second turn' });
+    f.emit(13, { type: 'run_end', sessionId: child, generation: 7, outcome: 'success' });
+    assert.match(f.output(), /second turn/u);
+    assert.equal(f.output().split('[run-end child-id #7] success').length - 1, 2);
+    assert.equal(inspect.mock.callCount(), 1);
+    f.enter('/quit');
+    assert.equal(await f.status, 0);
+    assert.equal(f.detach.mock.callCount(), 1);
+  },
+);
 
-await test('root settlement dispatch ignores model errors and aborts but fences stale or duplicate runs', async (t) => {
-  const engine = fakeEngine();
-  const { dispatch } = harness(t, () => engine, false);
-  // Use the production handlers for both outcomes, not a stand-alone settlement predicate.
-  await dispatch('session_start');
-  const delivery = { id: messageId('mail'), from: child, to: root, text: 'mail' };
-  const custom = { role: 'custom', ...agentMessage(delivery) };
-  for (const [index, stopReason] of ['error', 'aborted'].entries()) {
-    await dispatch('agent_start');
-    await dispatch('message_start', { message: custom });
-    await dispatch('message_end', { message: { role: 'assistant', stopReason, content: [] } });
-    await dispatch('agent_end');
-    assert.equal(engine.rootSettled.mock.callCount(), index);
-    await dispatch('agent_settled', { aborted: stopReason === 'aborted' });
-    await dispatch('agent_settled', { aborted: false });
-  }
-  assert.deepEqual(
-    engine.rootObserved.mock.calls.map(({ arguments: args }) => args),
-    [[delivery], [delivery]],
-  );
-  assert.deepEqual(
-    engine.rootSettled.mock.calls.map(({ arguments: args }) => args),
-    [[], []],
-  );
-});
+await test(
+  'route input and interruption through the selected ID without blocking on model work',
+  { timeout: 5_000 },
+  async () => {
+    const pendingPrompt = Promise.withResolvers<undefined>();
+    const prompt = test.mock.fn((_id, _text) => pendingPrompt.promise);
+    const interrupt = test.mock.fn(() => Promise.resolve());
+    const decide = test.mock.fn(() => Promise.resolve(messageId('replacement')));
+    const close = test.mock.fn(() => Promise.resolve());
+    const f = fixture({ prompt, interrupt, decide, close });
+    await f.done('[ready]');
+    f.enter(
+      '/select child-id\nactual child input\n/interrupt\n/retry review-id confirmed safe\n/inspect',
+    );
+    await f.done('[inspect-end]');
+    assert.deepEqual(prompt.mock.calls[0]?.arguments, [child, 'actual child input']);
+    assert.deepEqual(interrupt.mock.calls[0]?.arguments, [child]);
+    assert.deepEqual(decide.mock.calls[0]?.arguments, [mailId, 'retry', 'confirmed safe']);
+    assert.match(f.output(), /\[retry\] review-id -> replacement/u);
+    assert.match(f.output(), /\[mail\] review-id state=needs_review/u);
+    f.enter('/select root');
+    f.enter('/quit');
+    assert.equal(await f.status, 0);
+    assert.equal(close.mock.callCount(), 1);
+    pendingPrompt.resolve(undefined);
+  },
+);
 
-await test('binding summarizes history and queued recovery once; live review transitions do not query', async (t) => {
-  const historical = review('historical');
-  const recovered = review('recovered', child);
-  const next = fakeEngine([letter(historical)]);
-  let first: ReturnType<typeof fakeEngine> | undefined;
-  const { dispatch, warnings, published } = harness(t, () => {
-    if (first) return next;
-    first = fakeEngine([letter(historical), letter(recovered)], recovered);
-    return first;
-  });
-  await dispatch('session_start');
-  assert.ok(first);
-  assert.equal(warnings.length, 1);
-  assert.match(warnings[0] ?? '', /2 .*need review.*affected recipients.*\/dokana inspect/u);
-  assert.ok(published.some((event) => (event as { data: unknown }).data === recovered));
-
-  const liveRoot = review('live-root');
-  const liveChild = review('live-child', child);
-  first.emit({ ...liveRoot, state: 'pending' });
-  first.emit({ ...review('ordinary'), state: 'done' });
-  assert.equal(warnings.length, 1);
-  assert.equal(first.snapshot.mock.callCount(), 1);
-  first.emit(liveRoot);
-  first.emit(liveRoot);
-  first.emit(liveChild);
-  first.emit({ ...liveRoot, state: 'abandoned' });
-  first.emit(liveRoot);
-  assert.equal(warnings.length, 4);
-  assert.match(warnings[1] ?? '', /live-root.*recipient root.*\/dokana inspect/u);
-  assert.match(warnings[2] ?? '', /live-child.*recipient child.*\/dokana inspect/u);
-  assert.equal(warnings[3], warnings[1]);
-  assert.equal(first.snapshot.mock.callCount(), 1);
-
-  await dispatch('agent_start');
-  await dispatch('session_tree');
-  assert.match(warnings[4] ?? '', /1 .*need review/u);
-  const before = published.length;
-  first.emit(review('stale'));
-  await dispatch('message_start', {
-    message: { role: 'custom', ...agentMessage(letter(historical)) },
-  });
-  await dispatch('agent_settled', { aborted: false });
-  assert.equal(warnings.length, 5);
-  assert.equal(published.length, before);
-  assert.equal(next.rootObserved.mock.callCount(), 0);
-  assert.equal(first.rootSettled.mock.callCount(), 0);
-  assert.equal(next.rootSettled.mock.callCount(), 0);
-  assert.equal(next.snapshot.mock.callCount(), 1);
-});
-
-await test('headless bindings forward events without review queries or warnings', async (t) => {
-  const engine = fakeEngine();
-  const { dispatch, warnings, published } = harness(t, () => engine, false);
-  await dispatch('session_start');
-  const event = review('headless');
-  engine.emit(event);
-  assert.deepEqual(warnings, []);
-  assert.equal(engine.snapshot.mock.callCount(), 0);
-  assert.deepEqual(published.at(-1), { type: 'message', data: event, pid: process.pid });
-});
-
-await test('a failed review baseline warns without dropping the binding', async (t) => {
-  const engine = fakeEngine();
-  engine.snapshot.mock.mockImplementation(() => {
-    throw new Error('snapshot unavailable');
-  });
-  const { dispatch, warnings } = harness(t, () => engine);
-  await dispatch('session_start');
-  assert.match(warnings[0] ?? '', /could not check.*\/dokana inspect/u);
-  engine.emit(review('still-bound'));
-  assert.equal(warnings.length, 2);
-  assert.match(warnings[1] ?? '', /still-bound/u);
-  await dispatch('agent_start');
-  await dispatch('agent_settled', { aborted: false });
-  assert.equal(engine.rootSettled.mock.callCount(), 1);
-  assert.equal(engine.snapshot.mock.callCount(), 1);
-});
+await test(
+  'session faults stay visible, engine faults and unsafe disposal exit nonzero',
+  { timeout: 5_000 },
+  async () => {
+    const f = fixture({ close: () => Promise.reject(new Error('writer could not be released')) });
+    await f.done('[ready]');
+    f.emit(5, { type: 'session_fault', sessionId: child, generation: 7, message: 'child failed' });
+    f.enter('/inspect');
+    await f.done('[inspect-end]');
+    assert.match(f.output(), /\[session-fault\] child-id child failed/u);
+    f.emit(6, { type: 'fault', message: 'engine failed' });
+    assert.equal(await f.status, 1);
+    assert.match(f.errors(), /\[fault\] engine failed/u);
+    assert.match(f.errors(), /\[close-error\] writer could not be released/u);
+    assert.equal(f.detach.mock.callCount(), 1);
+  },
+);

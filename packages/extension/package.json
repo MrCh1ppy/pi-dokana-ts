@@ -6,6 +6,9 @@
   "engines": {
     "node": "24.22.3"
   },
+  "bin": {
+    "pi-dokana": "dist/cli.js"
+  },
   "files": [
     "dist"
   ],

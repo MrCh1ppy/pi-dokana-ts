@@ -1,11 +1,12 @@
+// Historical main-thread orchestration, kept as a test-only reference.
 import { randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
-import type { Controls, Delivery, Instance, OpenInstance } from './engine.js';
-import type { Position, ReadHistory } from './history.js';
-import { sessionId } from './engine.js';
-import type { InstanceToken, SessionId, MessageId } from './engine.js';
-import type { Identity, Letter, StoredActor, Store, Change } from './store.js';
+import type { Controls, Delivery, Instance, OpenInstance } from '../../dist/core/engine.js';
+import type { Position, ReadHistory } from '../../dist/core/history.js';
+import { sessionId } from '../../dist/core/engine.js';
+import type { InstanceToken, SessionId, MessageId } from '../../dist/core/engine.js';
+import type { Identity, Letter, StoredActor, Store, Change } from '../../dist/core/store.js';
 
 export interface EngineOptions {
   identity: Identity;

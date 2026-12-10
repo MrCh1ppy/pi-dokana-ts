@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { agentMessage, messageId, readDelivery, sessionId } from '@dokana/engine';
+import { agentMessage, messageId, readDelivery, sessionId } from './legacy/index.js';
 
-test('the live envelope preserves details and body and requires matching content', () => {
+await test('the live envelope preserves details and body and requires matching content', () => {
   const text = '  first\r\n\nfrom @other\nlast \n';
   for (const from of ['sender', '@sender']) {
     const delivery = { id: messageId('mail'), from: sessionId(from), to: sessionId('root'), text };

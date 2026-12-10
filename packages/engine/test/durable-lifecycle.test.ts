@@ -4,8 +4,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { SessionManager } from '@earendil-works/pi-coding-agent';
-import { agentMessage, openEngine, sessionId, type SessionId, type Change } from '@dokana/engine';
-import type { Controls, OpenInstance } from '@dokana/engine';
+import {
+  agentMessage,
+  openEngine,
+  sessionId,
+  type SessionId,
+  type Change,
+} from './legacy/index.js';
+import type { Controls, OpenInstance } from './legacy/index.js';
 
 for (const failedRelease of [false, true])
   await test(
