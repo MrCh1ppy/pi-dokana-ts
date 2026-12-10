@@ -218,7 +218,7 @@ def main(base):
     if cache:
         npm += ["--cache", cache, "--offline"]
     subprocess.run(
-        npm + ["@earendil-works/pi-coding-agent@1.8.0", *map(str, app.glob("*.tgz"))],
+        npm + ["@earendil-works/pi-coding-agent@1.9.0", *map(str, app.glob("*.tgz"))],
         env=env,
         cwd=app,
         check=True,
