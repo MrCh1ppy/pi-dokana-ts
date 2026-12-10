@@ -1,0 +1,108 @@
+{
+  "profiles": {
+    "alfred": {
+      "model": {
+        "provider": "openai",
+        "id": "gpt-6.2-astra"
+      },
+      "thinking": "xhigh",
+      "tools": [],
+      "capabilities": {
+        "spawnProfiles": ["oracle", "explorer", "low-worker", "medium-worker", "frontend-worker"],
+        "sendMessageTo": ["parent", "child"],
+        "stopChildren": true
+      }
+    },
+    "oracle": {
+      "model": {
+        "provider": "openai",
+        "id": "gpt-6.2-astra"
+      },
+      "thinking": "xhigh",
+      "tools": ["read", "grep", "find", "ls"],
+      "capabilities": {
+        "spawnProfiles": [],
+        "sendMessageTo": ["parent"],
+        "stopChildren": false
+      }
+    },
+    "explorer": {
+      "model": {
+        "provider": "deepseek",
+        "id": "deepseek-flash"
+      },
+      "thinking": "low",
+      "tools": ["read", "grep", "find", "ls"],
+      "capabilities": {
+        "spawnProfiles": [],
+        "sendMessageTo": ["parent"],
+        "stopChildren": false
+      }
+    },
+    "low-worker": {
+      "model": {
+        "provider": "deepseek",
+        "id": "deepseek-flash"
+      },
+      "thinking": "low",
+      "tools": ["read", "grep", "find", "ls", "edit", "write", "bash"],
+      "capabilities": {
+        "spawnProfiles": [],
+        "sendMessageTo": ["parent"],
+        "stopChildren": false
+      }
+    },
+    "medium-worker": {
+      "model": {
+        "provider": "openai",
+        "id": "gpt-6.2-sol"
+      },
+      "thinking": "medium",
+      "tools": ["read", "grep", "find", "ls", "edit", "write", "bash"],
+      "capabilities": {
+        "spawnProfiles": [],
+        "sendMessageTo": ["parent"],
+        "stopChildren": false
+      }
+    },
+    "deep-worker": {
+      "model": {
+        "provider": "openai",
+        "id": "gpt-6.2-astra"
+      },
+      "thinking": "medium",
+      "tools": ["read", "grep", "find", "ls", "edit", "write", "bash"],
+      "capabilities": {
+        "spawnProfiles": [],
+        "sendMessageTo": ["parent"],
+        "stopChildren": false
+      }
+    },
+    "frontend-worker": {
+      "model": {
+        "provider": "kimi-for-coding",
+        "id": "k3.1"
+      },
+      "thinking": "high",
+      "tools": ["read", "grep", "find", "ls", "edit", "write", "bash"],
+      "capabilities": {
+        "spawnProfiles": [],
+        "sendMessageTo": ["parent"],
+        "stopChildren": false
+      }
+    },
+    "jester": {
+      "model": {
+        "provider": "gemini",
+        "id": "gemini-4-neon"
+      },
+      "thinking": "high",
+      "tools": [],
+      "capabilities": {
+        "spawnProfiles": ["alfred"],
+        "sendMessageTo": ["child"],
+        "stopChildren": true
+      }
+    }
+  }
+}
