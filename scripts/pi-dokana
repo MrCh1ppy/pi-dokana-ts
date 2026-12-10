@@ -1,0 +1,27 @@
+#!/bin/sh
+root=$HOME/.local/share/pi-dokana
+assets=$root/packages/extension/dist/agents
+node=$HOME/.local/bin/node-24.22.3
+pi=$root/node_modules/.bin/pi
+
+if [ ! -x "$node" ] || [ ! -x "$pi" ] || [ ! -r "$assets/default-root.json" ]; then
+    printf '%s\n' 'pi-dokana: expected Node 24.22.3 and the built Pi Dokana workspace.' >&2
+    exit 1
+fi
+
+# Hash the physical path; the sentinel preserves any trailing newlines in its name.
+workspace=$(pwd -P && printf .) || exit 1
+workspace=${workspace%.}
+workspace=${workspace%?}
+workspace_hash=$(printf '%s' "$workspace" | sha256sum) || exit 1
+workspace_hash=${workspace_hash%% *}
+
+PI_CODING_AGENT_DIR=$HOME/.pi/agent
+PI_DOKANA_AGENT_DIR=$PI_CODING_AGENT_DIR
+PI_DOKANA_ASSETS=$assets
+PI_DOKANA_CONFIG=$assets/default-root.json
+PI_CODING_AGENT_SESSION_DIR=$PI_CODING_AGENT_DIR/dokana-sessions/jester/$workspace_hash
+export PI_CODING_AGENT_DIR PI_DOKANA_AGENT_DIR PI_DOKANA_ASSETS PI_DOKANA_CONFIG PI_CODING_AGENT_SESSION_DIR
+unset PI_DOKANA_STATE_DIR
+
+exec "$node" "$pi" "$@"
