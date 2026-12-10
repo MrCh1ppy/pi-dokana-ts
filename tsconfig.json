@@ -1,0 +1,10 @@
+{
+  "files": [],
+  "references": [
+    { "path": "packages/engine" },
+    { "path": "packages/extension" },
+    { "path": "packages/engine/test" },
+    { "path": "packages/extension/test" },
+    { "path": "scripts" }
+  ]
+}
