@@ -10,7 +10,7 @@ import {
   SettingsManager,
 } from '@earendil-works/pi-coding-agent';
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
-import { agentMessage, readDelivery } from '@dokana/engine';
+import { agentMessage, readDelivery, sessionId, messageId } from '@dokana/engine';
 import { localModel } from './model.js';
 
 for (const mode of ['default', 'all']) {
@@ -68,10 +68,18 @@ for (const mode of ['default', 'all']) {
     const run = session.prompt('human input');
     await Promise.race([entered.promise, fail.promise]);
     for (const id of ['first', 'second']) {
-      api.sendMessage(agentMessage({ id, from: 'A', to: 'J', text: 'identical mail' }), {
-        triggerTurn: true,
-        deliverAs: 'steer',
-      });
+      api.sendMessage(
+        agentMessage({
+          id: messageId(id),
+          from: sessionId('A'),
+          to: sessionId('J'),
+          text: 'identical mail',
+        }),
+        {
+          triggerTurn: true,
+          deliverAs: 'steer',
+        },
+      );
     }
     release.resolve(undefined);
     await Promise.race([run, fail.promise]);

@@ -2,13 +2,12 @@ import { randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { Controls, Delivery, Instance, OpenInstance } from './engine.js';
-import { history } from './history.js';
-import type { Position } from './history.js';
-import { Journal } from './journal.js';
-import type { Identity, Letter, StoredActor } from './journal.js';
+import type { Position, ReadHistory } from './history.js';
+import { sessionId } from './engine.js';
+import type { InstanceToken, SessionId, MessageId } from './engine.js';
+import type { Identity, Letter, StoredActor, Store, Change } from './store.js';
 
 export interface EngineOptions {
-  database: string;
   identity: Identity;
   open: OpenInstance;
   /** Read the current host session, not a captured session ID. */
@@ -18,7 +17,15 @@ export interface EngineOptions {
   onError(error: unknown): void;
 }
 
-export function openEngine(options: EngineOptions) {
+export function startEngine(
+  options: EngineOptions,
+  history: ReadHistory,
+  openStore: (
+    scope: Identity,
+    acceptedLeaf: (to: SessionId) => string | null,
+    publish: (event: Change) => void,
+  ) => Store,
+) {
   const scope = {
     ...options.identity,
     workspace: realpathSync(options.identity.workspace),
@@ -36,31 +43,30 @@ export function openEngine(options: EngineOptions) {
   }
   rootPosition();
   // Empty string means the verified initial (empty) root; NULL means no proof.
-  const journal = new Journal(options.database, scope, (to) =>
-    to === scope.root ? (rootPosition().leaf ?? '') : null,
+  const journal = openStore(
+    scope,
+    (to) => (to === scope.root ? (rootPosition().leaf ?? '') : null),
+    notify,
   );
-  const { db } = journal;
-  const actor = (id: string) => journal.actor(id);
+  const actor = (id: SessionId) => journal.actor(id);
   interface Slot {
     instance?: Instance;
-    seen: Set<string>;
+    seen: Set<MessageId>;
+    token: InstanceToken;
   }
-  const slots = new Map<string, Slot>();
-  const releasing = new Map<string, Promise<void>>();
-  const tasks = new Map<string, Promise<void>>();
-  const listeners = new Set<() => void>();
+  const slots = new Map<SessionId, Slot>();
+  const releasing = new Map<SessionId, Promise<void>>();
+  const tasks = new Map<SessionId, Promise<void>>();
+  const listeners = new Set<(event: Change) => void>();
   let closed = false,
-    notified = false,
     closing: Promise<void> | undefined;
   const active = () => !closed;
-  function notify() {
-    if (notified) return;
-    notified = true;
+  function notify(event: Change) {
+    Object.freeze(event);
     queueMicrotask(() => {
-      notified = false;
       for (const fn of listeners) {
         try {
-          fn();
+          fn(event);
         } catch (error) {
           options.onError(error);
         }
@@ -82,11 +88,8 @@ export function openEngine(options: EngineOptions) {
     // A non-null saved anchor must always be provable, even before first delivery.
     branch(a, p.leaf);
   }
-  function review(id: string, reason: string) {
-    db.prepare(
-      "UPDATE messages SET state='needs_review',reason=? WHERE id=? AND state IN ('pending','attempted','context')",
-    ).run(reason, id);
-    notify();
+  function review(id: MessageId, reason: string) {
+    journal.review(id, reason);
   }
   function evidence(m: Letter) {
     const a = actor(m.to);
@@ -117,28 +120,27 @@ export function openEngine(options: EngineOptions) {
       return err instanceof Error ? err.message : 'Unreadable history';
     }
   }
-  const inbox = (id: string) => journal.inbox(id);
-  function release(id: string) {
+  const inbox = (id: SessionId) => journal.inbox(id);
+  function release(id: SessionId) {
     const slot = slots.get(id);
     slots.delete(id); // Invalidate tools and callbacks before abort/dispose.
     if (!slot?.instance) return releasing.get(id);
     return retire(id, slot.instance);
   }
-  function retire(id: string, instance: Instance) {
+  function retire(id: SessionId, instance: Instance) {
     // Retain a rejected fence until process exit: rejection does not prove disposal.
     const p = Promise.resolve()
       .then(() => instance.close())
       .then(() => {
         releasing.delete(id);
-        notify();
       });
     releasing.set(id, p);
     return p;
   }
-  function controls(id: string, slot?: Slot): Controls {
+  function controls(id: SessionId, slot?: Slot): Controls {
     function authorize() {
       host();
-      if (slot && slots.get(id) !== slot) throw new Error('Expired instance');
+      if (slot && slots.get(id)?.token !== slot.token) throw new Error('Expired instance');
       const self = actor(id);
       if (!self || self.stopped) throw new Error('Session stopped');
       return self;
@@ -146,22 +148,16 @@ export function openEngine(options: EngineOptions) {
     return {
       spawn(profile, message) {
         authorize();
-        const child = randomUUID();
+        const child = sessionId(randomUUID());
         const trigger = slot?.seen.values().next().value ?? null;
         journal.tx(() => {
-          db.prepare('INSERT INTO sessions(id,parent,profile,createdDuring) VALUES(?,?,?,?)').run(
-            child,
-            id,
-            profile ?? null,
-            trigger,
-          );
+          journal.create(child, id, profile ?? null, trigger);
           if (message !== undefined) {
             if (!message.trim()) throw new Error('Empty message');
             journal.insert(id, child, message, 'send', trigger);
           }
         });
         if (message !== undefined) wake(child);
-        notify();
         return child;
       },
       send: async (to, text) => {
@@ -171,7 +167,6 @@ export function openEngine(options: EngineOptions) {
           throw new Error('Not a live parent or direct child');
         if (!text.trim()) throw new Error('Empty message');
         journal.insert(id, to, text, 'send', slot?.seen.values().next().value ?? null);
-        notify();
         wake(to);
         await Promise.resolve();
       },
@@ -179,34 +174,20 @@ export function openEngine(options: EngineOptions) {
         authorize();
         if (actor(child)?.parent !== id) throw new Error('Not a direct child');
         journal.tx(() => {
-          const descendants = db
-            .prepare(
-              `WITH RECURSIVE descendants(id,stopped) AS (
-            SELECT id,stopped FROM sessions WHERE parent=? UNION ALL
-            SELECT s.id,s.stopped FROM sessions s JOIN descendants d ON s.parent=d.id
-          ) SELECT id,stopped FROM descendants ORDER BY id`,
-            )
-            .all(child);
+          const descendants = journal.descendants(child);
           const live = descendants.filter(
-            (row) =>
-              !row['stopped'] || releasing.has(String(row['id'])) || tasks.has(String(row['id'])),
+            (row) => !row.stopped || releasing.has(row.id) || tasks.has(row.id),
           );
           if (live.length)
-            throw new Error(
-              `Stop descendants first: ${live.map((row) => String(row['id'])).join(', ')}`,
-            );
-          db.prepare('UPDATE sessions SET stopped=1 WHERE id=?').run(child);
-          db.prepare(
-            `UPDATE messages SET state='abandoned',reason='Recipient stopped' WHERE "to"=? AND state NOT IN ('done','abandoned')`,
-          ).run(child);
+            throw new Error(`Stop descendants first: ${live.map((row) => row.id).join(', ')}`);
+          journal.stop(child);
         });
-        notify();
         await release(child);
         await tasks.get(child);
       },
     };
   }
-  const next = (id: string) => journal.next(id);
+  const next = (id: SessionId) => journal.next(id);
   function settle(a: StoredActor, slot: Slot, body: string | undefined) {
     if (closed || slots.get(a.id) !== slot) return;
     const ids = [...slot.seen];
@@ -220,14 +201,13 @@ export function openEngine(options: EngineOptions) {
           throw new Error('Settlement lacks matching history');
       }
       journal.settle(a, ids, body, pos.leaf);
-      notify();
       if (body && a.parent) wake(a.parent);
     } catch (error) {
       for (const id of ids) review(id, 'Settlement not proven');
       options.onError(error);
     }
   }
-  async function drain(id: string) {
+  async function drain(id: SessionId) {
     while (active()) {
       try {
         await releasing.get(id);
@@ -249,21 +229,14 @@ export function openEngine(options: EngineOptions) {
         if (prior !== 'not in history' && prior !== 'no JSONL') throw new Error(prior);
         let slot = slots.get(id);
         if (id !== scope.root && !slot) {
-          const fresh: Slot = { seen: new Set() };
+          if (!a.parent) throw new Error('Missing child parent');
+          const fresh: Slot = { seen: new Set(), token: Symbol(id) };
           slots.set(id, fresh);
           const valid = () => !closed && slots.get(id) === fresh;
-          const instance = await options.open(a, controls(id, fresh), {
+          const instance = await options.open({ ...a, parent: a.parent }, controls(id, fresh), {
             observed(key) {
-              if (
-                valid() &&
-                db
-                  .prepare(
-                    `UPDATE messages SET state='context' WHERE id=? AND "to"=? AND state='attempted'`,
-                  )
-                  .run(key, id).changes
-              ) {
+              if (valid() && journal.observe(key, id)) {
                 fresh.seen.add(key);
-                notify();
               }
             },
             settled(body) {
@@ -305,15 +278,12 @@ export function openEngine(options: EngineOptions) {
             (a.history && a.history !== pos.file)
           )
             throw new Error('Driver identity mismatch');
-          db.prepare('UPDATE sessions SET history=?, pi=? WHERE id=?').run(pos.file, pos.pi, id);
+          journal.saveHistory(id, pos);
         }
         host();
         const pos = id === scope.root ? rootPosition() : slot?.instance?.position?.();
         if (!pos) throw new Error('Missing Pi position');
-        db.prepare(
-          "UPDATE messages SET state='attempted',anchor=?,attemptFile=?,attemptPi=? WHERE id=?",
-        ).run(pos.leaf, pos.file, pos.pi, m.id);
-        notify();
+        journal.attempt(m, pos);
         const envelope = { id: m.id, from: m.from, to: id, text: m.text };
         if (id === scope.root) options.receive(envelope);
         else await slot?.instance?.submit(envelope);
@@ -337,13 +307,12 @@ export function openEngine(options: EngineOptions) {
       }
     }
   }
-  function wake(id: string) {
+  function wake(id: SessionId) {
     if (closed || tasks.has(id)) return;
     const task = Promise.resolve()
       .then(() => drain(id))
       .finally(() => {
         tasks.delete(id);
-        notify();
         if (!closed && next(id)) wake(id);
       });
     tasks.set(id, task);
@@ -365,7 +334,7 @@ export function openEngine(options: EngineOptions) {
     );
     for (const id of recipients) if (next(id)) wake(id);
   } catch (err) {
-    db.close();
+    journal.close();
     throw err;
   }
 
@@ -379,7 +348,7 @@ export function openEngine(options: EngineOptions) {
         busy: [...new Set([...tasks.keys(), ...slots.keys(), ...releasing.keys()])],
       };
     },
-    subscribe(fn: () => void) {
+    subscribe(fn: (event: Change) => void) {
       host();
       listeners.add(fn);
       return () => {
@@ -390,26 +359,22 @@ export function openEngine(options: EngineOptions) {
       if (closed) return;
       host();
       if (message.to !== scope.root) return;
-      db.prepare(
-        `UPDATE messages SET state='context' WHERE state='attempted' AND "to"=? AND id=? AND "from"=? AND text=?`,
-      ).run(scope.root, message.id, message.from, message.text);
-      notify();
+      journal.observe(message.id, scope.root, message);
     },
     rootSettled(success: boolean) {
       if (closed) return;
       host();
       const a = actor(scope.root);
       if (!a) throw new Error('Missing root');
-      const ids: string[] = [];
+      const ids: MessageId[] = [];
       for (const m of inbox(a.id).filter((x) => x.state === 'context')) {
         if (evidence(m) === 'written to context') {
           ids.push(m.id);
         } else review(m.id, `Unproven root settlement; ${diagnose(m)}`);
       }
       journal.settle(a, ids, success ? 'root settled' : undefined, rootPosition().leaf);
-      notify();
     },
-    decide(id: string, choice: 'retry' | 'abandon', reason: string) {
+    decide(id: MessageId, choice: 'retry' | 'abandon', reason: string) {
       host();
       if (!['abandon', 'retry'].includes(choice)) throw new Error('Invalid decision');
       if (!reason.trim()) throw new Error('Decision reason required');
@@ -438,16 +403,12 @@ export function openEngine(options: EngineOptions) {
       if (reset && (actor(m.to)?.cursor || inbox(m.to).some((x) => x.state === 'done')))
         throw new Error('Previously committed history missing');
       const replacement = journal.tx(() => {
-        if (reset) db.prepare('UPDATE sessions SET history=NULL,pi=NULL WHERE id=?').run(m.to);
-        db.prepare("UPDATE messages SET state='abandoned',reason=? WHERE id=?").run(
-          `${m.reason ?? ''}; ${choice}: ${reason}; ${proof}`,
-          id,
-        );
+        if (reset) journal.saveHistory(m.to, null);
+        journal.abandon(m, `${m.reason ?? ''}; ${choice}: ${reason}; ${proof}`);
         return choice === 'retry'
           ? journal.insert(m.from, m.to, m.text, m.kind, m.trigger, id)
           : undefined;
       });
-      notify();
       wake(m.to);
       return replacement;
     },
@@ -464,11 +425,11 @@ export function openEngine(options: EngineOptions) {
           if (failed) {
             // Do not let GC release the writer lock while a failed driver might still run.
             process.once('exit', () => {
-              db.close();
+              journal.close();
             });
             throw failed.reason;
           }
-          db.close();
+          journal.close();
         });
       }
       return closing;

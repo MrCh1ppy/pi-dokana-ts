@@ -1,18 +1,21 @@
-import { createHash } from 'node:crypto';
 import { mkdirSync, realpathSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { DatabaseSync } from 'node:sqlite';
 import { SettingsManager } from '@earendil-works/pi-coding-agent';
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
-import { agentMessage, agentTools, openEngine, piDriver, readDelivery } from '@dokana/engine';
+import {
+  agentMessage,
+  agentTools,
+  openBoundEngine,
+  piDriver,
+  readDelivery,
+  sessionId,
+  messageId,
+} from '@dokana/engine';
 import { loadRoleConfiguration, resolveProfileModel } from './role-config.js';
 
 export { loadRoleConfiguration, resolveProfileModel } from './role-config.js';
 export type { RoleCapabilities, RoleConfiguration, RoleProfile } from './role-config.js';
-
-const hash = (...parts: (string | null)[]) =>
-  createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 
 export default function dokana(pi: ExtensionAPI): void {
   const agentDir = process.env['PI_DOKANA_AGENT_DIR'] ?? '';
@@ -40,12 +43,7 @@ export default function dokana(pi: ExtensionAPI): void {
   });
   const state = process.env['PI_DOKANA_STATE_DIR'] ?? join(agentDir, 'dokana');
   if (!isAbsolute(state)) throw new Error('PI_DOKANA_STATE_DIR must be absolute');
-  let engine: ReturnType<typeof openEngine> | undefined;
-  let writer: DatabaseSync | undefined;
-  const closeWriter = () => {
-    writer?.close();
-    writer = undefined;
-  };
+  let engine: ReturnType<typeof openBoundEngine> | undefined;
   let approved = false,
     finalText = false,
     diagnostic = 'not bound';
@@ -73,7 +71,7 @@ export default function dokana(pi: ExtensionAPI): void {
   const names = [...roles.root.tools, ...tools.map((t) => t.name)];
   for (const tool of tools) pi.registerTool(tool);
   const publish = (type: string, data: unknown) => {
-    pi.events.emit('dokana:event', { type, data, pid: process.pid });
+    pi.events.emit('dokana:event', Object.freeze({ type, data, pid: process.pid }));
   };
 
   async function close() {
@@ -84,8 +82,6 @@ export default function dokana(pi: ExtensionAPI): void {
     calls.clear();
     await engine?.close();
     engine = undefined;
-    process.off('exit', closeWriter);
-    closeWriter();
   }
   async function bind(ctx: ExtensionContext, tree: boolean) {
     await close();
@@ -107,18 +103,18 @@ export default function dokana(pi: ExtensionAPI): void {
       }
       requireAll();
       mkdirSync(state, { recursive: true, mode: 0o700 });
-      const root = sm.getSessionId();
-      writer = new DatabaseSync(join(state, `${hash(workspace, file)}.writer`));
-      writer.exec('BEGIN EXCLUSIVE');
-      process.once('exit', closeWriter);
-      const anchorType = 'dokana.branch';
-      if (tree && sm.getEntries().some((e) => e.parentId === sm.getLeafId()))
-        pi.appendEntry(anchorType, root);
-      const branch =
-        sm
-          .getBranch()
-          .findLast((e) => e.type === 'custom' && e.customType === anchorType && e.data === root)
-          ?.id ?? null;
+      const root = sessionId(sm.getSessionId());
+      const activeBranch = () => {
+        const anchorType = 'dokana.branch';
+        if (tree && sm.getEntries().some((e) => e.parentId === sm.getLeafId()))
+          pi.appendEntry(anchorType, root);
+        return (
+          sm
+            .getBranch()
+            .findLast((e) => e.type === 'custom' && e.customType === anchorType && e.data === root)
+            ?.id ?? null
+        );
+      };
       const token = Symbol(root);
       binding = token;
       if (
@@ -134,9 +130,9 @@ export default function dokana(pi: ExtensionAPI): void {
           throw new Error('Expired host binding');
         return { workspace, file, pi: root, leaf: sm.getLeafId(), idle: ctx.isIdle() };
       };
-      const instance = openEngine({
-        database: join(state, `${hash(workspace, root, file, branch)}.sqlite`),
-        identity: { workspace, root, file, branch },
+      const instance = openBoundEngine(state, {
+        branch: activeBranch,
+        identity: { workspace, root, file },
         current,
         open: piDriver({
           cwd: workspace,
@@ -152,8 +148,8 @@ export default function dokana(pi: ExtensionAPI): void {
               policy: role.capabilities,
             };
           },
-          onEvent: (actor, type, name) => {
-            if (binding === token) publish(type, { actor, name });
+          onEvent: (actor, type, name, callId) => {
+            if (binding === token) publish(type, Object.freeze({ sessionId: actor, name, callId }));
           },
         }),
         receive(m) {
@@ -167,13 +163,13 @@ export default function dokana(pi: ExtensionAPI): void {
         },
       });
       engine = instance;
-      instance.subscribe(() => {
-        if (binding === token) publish('inbox', instance.snapshot());
+      instance.subscribe((event) => {
+        if (binding === token) publish(event.type, event);
       });
       diagnostic = 'bound';
       pi.setActiveTools(names);
       ctx.ui.notify(`Dokana ready: ${roles.root.name}. /dokana allow enables delegation.`, 'info');
-      publish('bound', { root, branch, profile: roles.root.name });
+      publish('bound', { root, branch: instance.branch, profile: roles.root.name });
     } catch (error) {
       await close();
       diagnostic = error instanceof Error ? error.message : 'Dokana unavailable';
@@ -195,11 +191,25 @@ export default function dokana(pi: ExtensionAPI): void {
     return undefined;
   });
   pi.on('tool_execution_start', (e, ctx) => {
-    publish(e.type, { actor: ctx.sessionManager.getSessionId(), name: e.toolName });
+    publish(
+      e.type,
+      Object.freeze({
+        sessionId: sessionId(ctx.sessionManager.getSessionId()),
+        name: e.toolName,
+        callId: e.toolCallId,
+      }),
+    );
   });
   pi.on('tool_execution_end', (e, ctx) => {
     calls.delete(e.toolCallId);
-    publish(e.type, { actor: ctx.sessionManager.getSessionId(), name: e.toolName });
+    publish(
+      e.type,
+      Object.freeze({
+        sessionId: sessionId(ctx.sessionManager.getSessionId()),
+        name: e.toolName,
+        callId: e.toolCallId,
+      }),
+    );
   });
   pi.on('turn_start', () => {
     finalText = false;
@@ -230,7 +240,7 @@ export default function dokana(pi: ExtensionAPI): void {
         approved = true;
         ctx.ui.notify('Delegation enabled for this binding', 'info');
       } else if ((cmd === 'retry' || cmd === 'abandon') && id) {
-        engine.decide(id, cmd, reason.join(' '));
+        engine.decide(messageId(id), cmd, reason.join(' '));
         ctx.ui.notify(`Decision recorded: ${id}`, 'info');
       } else ctx.ui.notify(JSON.stringify(engine.snapshot()), 'info');
       return Promise.resolve();

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { SessionManager } from '@earendil-works/pi-coding-agent';
-import { agentMessage, openEngine } from '@dokana/engine';
+import { agentMessage, openEngine, sessionId } from '@dokana/engine';
 import type { Controls, Delivery } from '@dokana/engine';
 
 function fixture() {
@@ -13,7 +13,7 @@ function fixture() {
     file = join(workspace, 'root.jsonl');
   writeFileSync(file, '');
   const manager = SessionManager.open(file, workspace, workspace);
-  const root = manager.getSessionId(),
+  const root = sessionId(manager.getSessionId()),
     branch = manager.appendCustomEntry('anchor', {});
   const identity = { workspace, root, file, branch },
     database = join(workspace, 'state.db');
@@ -41,7 +41,7 @@ await test('workspace, root, file, branch and schema fence both open and live ca
   const first = openEngine(options);
   for (const override of [
     { workspace: tmpdir() },
-    { pi: 'other' },
+    { pi: sessionId('other') },
     { file: join(f.workspace, 'other') },
     { leaf: null },
   ]) {
@@ -53,7 +53,7 @@ await test('workspace, root, file, branch and schema fence both open and live ca
   assert.throws(() => first.controls.spawn(), /closed/u);
   for (const override of [
     { workspace: tmpdir() },
-    { root: 'other' },
+    { root: sessionId('other') },
     { file: join(f.workspace, 'other') },
     { branch: null },
   ]) {

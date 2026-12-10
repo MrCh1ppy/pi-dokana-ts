@@ -10,7 +10,14 @@ import {
   SettingsManager,
 } from '@earendil-works/pi-coding-agent';
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
-import { agentMessage, openEngine, piDriver, readDelivery } from '@dokana/engine';
+import {
+  agentMessage,
+  openEngine,
+  piDriver,
+  readDelivery,
+  sessionId,
+  type SessionId,
+} from '@dokana/engine';
 import { localModel } from './model.js';
 
 await test('host pi.sendMessage during agent_settled is not completion; custom history and the next settlement are', async (t) => {
@@ -34,7 +41,6 @@ await test('host pi.sendMessage during agent_settled is not completion; custom h
   const manager = SessionManager.create(cwd, cwd),
     settingsManager = SettingsManager.inMemory({ steeringMode: 'all' });
   let api: ExtensionAPI | undefined,
-    child = '',
     settlements = 0;
   const loader = new DefaultResourceLoader({
     cwd,
@@ -85,7 +91,7 @@ await test('host pi.sendMessage during agent_settled is not completion; custom h
   assert.ok(api);
   const file = manager.getSessionFile();
   assert.ok(file);
-  const pi = manager.getSessionId();
+  const pi = sessionId(manager.getSessionId());
   const engine = openEngine({
     database: join(cwd, 'db'),
     identity: { workspace: cwd, root: pi, file, branch: null },
@@ -101,7 +107,7 @@ await test('host pi.sendMessage during agent_settled is not completion; custom h
   t.after(async () => {
     await engine.close();
   });
-  child = engine.controls.spawn();
+  const child: SessionId = engine.controls.spawn();
   await Promise.race([session.prompt('start'), fault.promise]);
   await session.waitForIdle();
   assert.equal(rootTurns, 2);

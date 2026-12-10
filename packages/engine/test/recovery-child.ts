@@ -3,7 +3,7 @@ import { appendFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { defineTool, ModelRuntime, SessionManager } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
-import { agentMessage, openEngine, piDriver } from '@dokana/engine';
+import { agentMessage, openEngine, piDriver, sessionId } from '@dokana/engine';
 import type { Delivery } from '@dokana/engine';
 
 const [, , dir, mode] = process.argv;
@@ -13,7 +13,7 @@ const database = join(dir, 'state.db'),
 const root = existsSync(file) ? SessionManager.open(file) : undefined;
 // Root history is created by the parent test, using a real Pi manager.
 assert.ok(root);
-const rootId = root.getSessionId();
+const rootId = sessionId(root.getSessionId());
 const signal = (event: string) => {
   process.send?.(event);
 };
@@ -75,10 +75,12 @@ const engine = openEngine({
     throw err;
   },
 });
-engine.subscribe(() => {
+engine.subscribe((event) => {
   if (
     mode === 'commit' &&
-    engine.snapshot().messages.some((m) => m.kind === 'result' && m.state === 'pending')
+    event.type === 'message' &&
+    event.sessionId === rootId &&
+    event.state === 'pending'
   )
     freeze(mode);
 });

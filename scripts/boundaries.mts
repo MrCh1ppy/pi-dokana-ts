@@ -22,6 +22,17 @@ function violations(workspace: Workspace, filename: string, text: string): strin
   function check(specifier: string): void {
     if (specifier.startsWith('./') || specifier.startsWith('../')) {
       const path = relative(allowedDir, resolve(from, '..', specifier));
+      const layer = filename.split('/')[1];
+      if (
+        workspace === 'engine' &&
+        filename.startsWith('src/') &&
+        (layer === 'pi' || layer === 'sqlite') &&
+        !path.startsWith(`${layer}/`) &&
+        !path.startsWith('core/')
+      ) {
+        errors.push(`${filename}: forbidden layer ${specifier}`);
+        return;
+      }
       if (
         /\.(?:js|mjs|cjs)$/u.test(specifier) &&
         !/[%?#\\]/u.test(specifier) &&
@@ -31,8 +42,13 @@ function violations(workspace: Workspace, filename: string, text: string): strin
       )
         return;
     } else if (
-      (specifier.startsWith('node:') && isBuiltin(specifier) && specifier !== 'node:module') ||
-      (specifier === `@dokana/${workspace}` && !filename.startsWith('src/core/')) ||
+      (specifier.startsWith('node:') &&
+        isBuiltin(specifier) &&
+        specifier !== 'node:module' &&
+        (specifier !== 'node:sqlite' ||
+          (workspace === 'engine' &&
+            (filename.startsWith('src/sqlite/') || filename.startsWith('test/'))))) ||
+      (specifier === `@dokana/${workspace}` && filename.startsWith('test/')) ||
       (workspace === 'engine' &&
         (filename.startsWith('src/pi/') || filename.startsWith('test/')) &&
         ['@earendil-works/pi-coding-agent', 'typebox'].includes(specifier)) ||
@@ -98,6 +114,22 @@ assert.deepEqual(
   [],
 );
 assert.equal(violations('engine', 'src/core/example.ts', 'import "../pi/driver.js";').length, 1);
+for (const layer of ['core', 'pi']) {
+  for (const specifier of [
+    'node:sqlite',
+    '../core/../sqlite/journal.js',
+    '../index.js',
+    '@dokana/engine',
+  ]) {
+    assert.equal(
+      violations('engine', `src/${layer}/example.ts`, `type T = typeof import("${specifier}");`)
+        .length,
+      1,
+      specifier,
+    );
+  }
+}
+assert.equal(violations('extension', 'src/example.ts', 'import "node:sqlite";').length, 1);
 
 const errors = packages.flatMap((workspace) => {
   const cwd = resolve(root, 'packages', workspace);

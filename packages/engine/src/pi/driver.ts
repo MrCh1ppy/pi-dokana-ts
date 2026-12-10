@@ -8,7 +8,13 @@ import {
   SettingsManager,
 } from '@earendil-works/pi-coding-agent';
 import type { CreateAgentSessionOptions, ToolDefinition } from '@earendil-works/pi-coding-agent';
-import type { Actor, Controls, OpenInstance } from '../core/engine.js';
+import {
+  sessionId,
+  type Actor,
+  type Controls,
+  type OpenInstance,
+  type SessionId,
+} from '../core/engine.js';
 import { agentMessage, readDelivery } from '../core/mail.js';
 
 export interface ToolPolicy {
@@ -20,7 +26,7 @@ export interface ToolPolicy {
 export function agentTools(
   controls: Controls,
   policy: ToolPolicy,
-  parent?: string,
+  parent?: SessionId,
   checkCall?: (id: string) => void,
 ) {
   const result = (text: string) => ({ content: [{ type: 'text' as const, text }], details: {} });
@@ -53,7 +59,7 @@ export function agentTools(
               checkCall?.(id);
               if (!policy.sendMessageTo.includes(target === parent ? 'parent' : 'child'))
                 throw new Error('Forbidden recipient');
-              await controls.send(target, content);
+              await controls.send(sessionId(target), content);
               return result('Submitted');
             },
           }),
@@ -68,7 +74,7 @@ export function agentTools(
             parameters: Type.Object({ target: Type.String() }),
             execute: async (id, { target }) => {
               checkCall?.(id);
-              await controls.stop(target);
+              await controls.stop(sessionId(target));
               return result('Stopped');
             },
           }),
@@ -81,7 +87,7 @@ export function piDriver(
     cwd: string;
     agentDir: string;
     sessionDir: string;
-    onEvent?: (actor: string, type: string, name?: string) => void;
+    onEvent?: (actor: SessionId, type: string, name?: string, callId?: string) => void;
     configure?: (actor: Actor) => Pick<CreateAgentSessionOptions, 'model' | 'thinkingLevel'> & {
       prompt?: string;
       tools?: ToolDefinition[];
@@ -136,7 +142,7 @@ export function piDriver(
     let body: string | undefined;
     const unsubscribe = session.subscribe((event) => {
       if (event.type === 'tool_execution_start' || event.type === 'tool_execution_end')
-        options.onEvent?.(actor.id, event.type, event.toolName);
+        options.onEvent?.(actor.id, event.type, event.toolName, event.toolCallId);
       if (event.type === 'agent_start' || event.type === 'agent_settled')
         options.onEvent?.(actor.id, event.type);
       if (event.type === 'message_start' && event.message.role === 'custom') {
@@ -174,7 +180,7 @@ export function piDriver(
       position: () => ({
         workspace: manager.getCwd(),
         file: history,
-        pi: manager.getSessionId(),
+        pi: sessionId(manager.getSessionId()),
         leaf: manager.getLeafId(),
       }),
       idle: () => session.isIdle,

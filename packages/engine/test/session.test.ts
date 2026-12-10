@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { json } from 'node:stream/consumers';
 import { test } from 'node:test';
 import { AgentSession, ModelRuntime, SessionManager } from '@earendil-works/pi-coding-agent';
-import { openEngine, piDriver, readDelivery } from '@dokana/engine';
+import { openEngine, piDriver, readDelivery, sessionId, type SessionId } from '@dokana/engine';
 
 interface RequestBody {
   messages: { role: string; content: unknown }[];
@@ -24,8 +24,7 @@ await test(
     const replies: string[] = [];
     const pids: number[] = [];
     const requests: RequestBody[] = [];
-    let a = '',
-      b = '';
+    let b: SessionId | undefined;
     let bCalls = 0;
     let originalSession = '';
     const dispose = t.mock.method(AgentSession.prototype, 'dispose');
@@ -68,7 +67,10 @@ await test(
           }
         } else if (users.length === 2) {
           assert.ok(
-            users[0]?.includes('A-task') && users[1]?.includes('B-answer') && users[1].includes(b),
+            b &&
+              users[0]?.includes('A-task') &&
+              users[1]?.includes('B-answer') &&
+              users[1].includes(b),
           );
           assert.ok(body.messages.some((x) => x.role === 'assistant' && x.content === 'A-first'));
           if (tools.length === 3) {
@@ -81,7 +83,7 @@ await test(
         } else if (tools.length === 1) {
           const id = /[\da-f-]{36}/u.exec(JSON.stringify(tools[0]?.content))?.[0];
           assert.ok(id);
-          b = id;
+          b = sessionId(id);
           name = 'send_message';
           args = { target: b, content: 'extra-1' };
         } else if (tools.length === 2) {
@@ -157,9 +159,9 @@ await test(
     });
     const file = join(dir, 'root.jsonl');
     const engine = openEngine({
-      identity: { workspace: dir, file, root: 'J', branch: null },
+      identity: { workspace: dir, file, root: sessionId('J'), branch: null },
       database: join(dir, 'state.sqlite'),
-      current: () => ({ workspace: dir, file, pi: 'J', leaf: null }),
+      current: () => ({ workspace: dir, file, pi: sessionId('J'), leaf: null }),
       receive({ from, text }) {
         assert.equal(from, a);
         replies.push(text);
@@ -188,13 +190,14 @@ await test(
       await engine.close();
     });
     const root = engine.controls;
-    a = root.spawn();
+    const a: SessionId = root.spawn();
     await root.send(a, 'A-task');
     await done.promise;
     assert.deepEqual(replies, ['A-first', 'A-second']);
     assert.deepEqual(pids, [process.pid, process.pid, process.pid]);
     assert.equal(requests.length, 8);
     assert.equal(bCalls, 2);
+    assert.ok(b);
     const { messages, sessions } = engine.snapshot();
     for (const id of [a, b]) {
       const inbox = messages.filter((m) => m.to === id);

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { SessionManager } from '@earendil-works/pi-coding-agent';
-import { agentMessage, openEngine } from '@dokana/engine';
+import { agentMessage, openEngine, sessionId, type SessionId, type Change } from '@dokana/engine';
 import type { Controls, OpenInstance } from '@dokana/engine';
 
 for (const failedRelease of [false, true])
@@ -15,22 +15,21 @@ for (const failedRelease of [false, true])
     async () => {
       const workspace = mkdtempSync(join(tmpdir(), 'release-')),
         file = join(workspace, 'host.jsonl');
-      const identity = { workspace, file, root: 'J', branch: null };
+      const identity = { workspace, file, root: sessionId('J'), branch: null };
       const releasing = Promise.withResolvers<undefined>(),
         resume = Promise.withResolvers<undefined>(),
         ready = Promise.withResolvers<undefined>();
       const inputs: string[] = [],
         slots: Parameters<OpenInstance>[] = [],
         root: string[] = [];
-      let grandchild = '',
-        leaf = '';
+      let grandchild: SessionId | undefined, leaf: SessionId | undefined;
       const leafReady = Promise.withResolvers<Controls>();
       const closeError = new Error('driver could not confirm exit');
       const fenced = Promise.withResolvers<undefined>();
       const engine = openEngine({
         identity,
         database: join(workspace, 'db'),
-        current: () => ({ workspace, file, pi: 'J', leaf: null }),
+        current: () => ({ workspace, file, pi: identity.root, leaf: null }),
         receive(m) {
           root.push(m.text);
         },
@@ -44,7 +43,7 @@ for (const failedRelease of [false, true])
             const history = join(workspace, grandchild);
             return Promise.resolve({
               history,
-              position: () => ({ workspace, file: history, pi: grandchild, leaf: null }),
+              position: () => ({ workspace, file: history, pi: params[0].id, leaf: null }),
               idle: () => false,
               close: () => Promise.resolve(),
               submit: () => {
@@ -64,7 +63,7 @@ for (const failedRelease of [false, true])
             position: () => ({
               workspace,
               file: history,
-              pi: sm.getSessionId(),
+              pi: sessionId(sm.getSessionId()),
               leaf: sm.getLeafId(),
             }),
             idle: () => generation === 1,
@@ -77,7 +76,7 @@ for (const failedRelease of [false, true])
                 grandchild = ctl.spawn();
                 await ctl.send(grandchild, 'start descendant');
                 await leafReady.promise;
-                await ctl.send('J', 'explicit');
+                await ctl.send(identity.root, 'explicit');
                 events.settled('conclusion');
                 events.idle();
               } else if (m.text === 'third') ready.resolve(undefined);
@@ -93,7 +92,12 @@ for (const failedRelease of [false, true])
         },
       });
       try {
+        const changes: Change[] = [];
+        engine.subscribe((event) => {
+          changes.push(event);
+        });
         const a = engine.controls.spawn();
+        assert.throws(() => engine.controls.spawn('broken', ' '), /Empty message/u);
         await engine.controls.send(a, 'first');
         await releasing.promise;
         await Promise.all([engine.controls.send(a, 'second'), engine.controls.send(a, 'third')]);
@@ -120,9 +124,11 @@ for (const failedRelease of [false, true])
         await ready.promise;
         assert.equal(slots.length, 2);
         assert.deepEqual(inputs, ['first', 'second', 'third']);
+        assert.ok(grandchild && leaf);
+        const blockers = [grandchild, leaf];
         await assert.rejects(
           engine.controls.stop(a),
-          (e) => e instanceof Error && e.message.includes(grandchild) && e.message.includes(leaf),
+          (e) => e instanceof Error && blockers.every((id) => e.message.includes(id)),
         );
         assert.ok(!engine.snapshot().sessions.find((s) => s.id === grandchild)?.stopped);
         await (await leafReady.promise).stop(leaf);
@@ -131,6 +137,12 @@ for (const failedRelease of [false, true])
         slots[1]?.[2].settled('cancelled');
         assert.deepEqual(root, ['explicit', 'conclusion']);
         const snapshot = engine.snapshot();
+        assert.deepEqual(
+          changes
+            .filter((e) => e.type === 'session' && e.state === 'created')
+            .map((e) => e.sessionId),
+          [a, grandchild, leaf],
+        ); // No notification for the rolled-back spawn.
         assert.ok(snapshot.sessions.find((s) => s.id === grandchild)?.stopped);
         const [first, , explicit, result] = snapshot.messages;
         assert.ok(first && explicit && result);
@@ -141,6 +153,16 @@ for (const failedRelease of [false, true])
         assert.deepEqual(
           snapshot.messages.slice(-2).map((m) => m.state),
           ['abandoned', 'abandoned'],
+        );
+        assert.deepEqual(
+          changes
+            .filter((e) => e.type === 'message' && e.messageId === first.id)
+            .map((e) => e.state),
+          ['pending', 'attempted', 'context', 'done'],
+        );
+        assert.deepEqual(
+          changes.filter((e) => e.type === 'session' && e.sessionId === a).map((e) => e.state),
+          ['created', 'stopped'],
         );
         await assert.rejects(engine.controls.send(a, 'after stop'), /live parent/u);
       } finally {
@@ -158,9 +180,9 @@ await test('startup failure parks only its inbox; switch and normal shutdown nev
     delivered = Promise.withResolvers<undefined>();
   let calls = 0;
   const options: Parameters<typeof openEngine>[0] = {
-    identity: { workspace, file, root: 'J', branch: null },
+    identity: { workspace, file, root: sessionId('J'), branch: null },
     database: join(workspace, 'db'),
-    current: () => ({ workspace, file, pi: 'J', leaf: null }),
+    current: () => ({ workspace, file, pi: sessionId('J'), leaf: null }),
     receive() {
       calls++;
       delivered.resolve(undefined);
@@ -175,7 +197,7 @@ await test('startup failure parks only its inbox; switch and normal shutdown nev
         history,
         position: () => ({ workspace, file: history, pi: a.id, leaf: null }),
         idle: () => false,
-        submit: () => ctl.send('J', 'still running'),
+        submit: () => ctl.send(sessionId('J'), 'still running'),
         close: () => Promise.resolve(),
       });
     },

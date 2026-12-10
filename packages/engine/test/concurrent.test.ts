@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { defineTool } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
-import { openEngine, piDriver } from '@dokana/engine';
+import { openEngine, piDriver, sessionId, type SessionId } from '@dokana/engine';
 import type { Delivery } from '@dokana/engine';
 import { localModel } from './model.js';
 
@@ -23,9 +23,9 @@ await test('three Pi sessions interleave tools; the next model payload consumes 
   const done = Promise.withResolvers<undefined>();
   let finalCalls = 0,
     mids = 0,
-    a = '',
-    b = '',
-    c = '';
+    a: SessionId,
+    b: SessionId,
+    c: SessionId;
   const model = await localModel(
     dir,
     (p) => {
@@ -68,10 +68,10 @@ await test('three Pi sessions interleave tools; the next model payload consumes 
         case 0:
           return call('spawn_agent', { profile: 'B', message: 'begin B' });
         case 1:
-          b = String(tools[0]?.content);
+          b = sessionId(tools[0]?.content);
           return call('spawn_agent', { profile: 'C', message: 'begin C' });
         case 2:
-          c = String(tools[1]?.content);
+          c = sessionId(tools[1]?.content);
           return call('gate_A');
         default:
           mids++;
@@ -120,8 +120,8 @@ await test('three Pi sessions interleave tools; the next model payload consumes 
   const file = join(dir, 'root.jsonl');
   const engine = openEngine({
     database: join(dir, 'state.db'),
-    identity: { workspace: dir, root: 'J', file, branch: null },
-    current: () => ({ workspace: dir, pi: 'J', file, leaf: null }),
+    identity: { workspace: dir, root: sessionId('J'), file, branch: null },
+    current: () => ({ workspace: dir, pi: sessionId('J'), file, leaf: null }),
     receive(m) {
       received.push(m);
       done.resolve(undefined);
@@ -197,8 +197,8 @@ await test('truncated Pi output needs review without publishing partial text or 
   const file = join(dir, 'host.jsonl');
   const engine = openEngine({
     database: join(dir, 'db'),
-    identity: { workspace: dir, file, root: 'J', branch: null },
-    current: () => ({ workspace: dir, file, pi: 'J', leaf: null }),
+    identity: { workspace: dir, file, root: sessionId('J'), branch: null },
+    current: () => ({ workspace: dir, file, pi: sessionId('J'), leaf: null }),
     open: piDriver({ cwd: dir, sessionDir: dir, agentDir: dir, ...model }),
     receive: (m) => {
       result.resolve(m);
