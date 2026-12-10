@@ -6,7 +6,7 @@
         "id": "gpt-6.2-astra"
       },
       "thinking": "xhigh",
-      "tools": [],
+      "tools": ["ls", "find", "bash"],
       "capabilities": {
         "spawnProfiles": ["oracle", "explorer", "low-worker", "medium-worker", "frontend-worker"],
         "sendMessageTo": ["parent", "child"],

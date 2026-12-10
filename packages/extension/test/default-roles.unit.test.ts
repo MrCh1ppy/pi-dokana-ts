@@ -23,7 +23,8 @@ await test('packaged default is Jester with the complete, restricted role catalo
     sendMessageTo: ['parent', 'child'],
     stopChildren: true,
   });
-  for (const role of [root, alfred]) assert.deepEqual(role.tools, []);
+  assert.deepEqual(root.tools, []);
+  assert.deepEqual(alfred.tools, ['ls', 'find', 'bash']);
   const models = {
     jester: ['gemini', 'gemini-4-neon', 'high'],
     alfred: ['openai', 'gpt-6.2-astra', 'xhigh'],

@@ -23,6 +23,8 @@ DIRECT = os.environ.get("DOKANA_TEST_DIRECT_ALFRED") == "1"
 ENTRY = "alfred" if DIRECT else "jester"
 CHILD = "explorer" if DIRECT else "alfred"
 REPORT = "EXPLORER-EVIDENCE" if DIRECT else "ALFRED-EVIDENCE"
+JESTER_TOOLS = ["send_message", "spawn_agent", "stop_agent"]
+ALFRED_TOOLS = ["bash", "find", "ls", *JESTER_TOOLS]
 
 
 class Model(http.server.BaseHTTPRequestHandler):
@@ -38,7 +40,7 @@ class Model(http.server.BaseHTTPRequestHandler):
         names = sorted(t["function"]["name"] for t in body.get("tools", []))
         name, args, text = None, {}, None
         if ("You are Alfred" if DIRECT else "You are Jester") in prompt:
-            assert names == ["send_message", "spawn_agent", "stop_agent"], names
+            assert names == (ALFRED_TOOLS if DIRECT else JESTER_TOOLS), names
             if "resume verification" in last:
                 assert any("HANDOFF-COMPLETE" in str(m["content"]) for m in messages[:-1])
                 text = "RESUME-VERIFIED"
@@ -62,7 +64,7 @@ class Model(http.server.BaseHTTPRequestHandler):
                     {"profile": CHILD, "message": "Investigate evidence.txt read-only."},
                 )
         elif "You are Alfred" in prompt:
-            assert names == ["send_message", "spawn_agent", "stop_agent"], names
+            assert names == ALFRED_TOOLS, names
             if "EXPLORER-EVIDENCE" in last:
                 text = "ALFRED-EVIDENCE"
             elif messages[-1]["role"] == "tool":

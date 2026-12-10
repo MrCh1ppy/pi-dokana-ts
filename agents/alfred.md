@@ -36,7 +36,9 @@ Consider reliability, context reuse, available capacity, latency, and total effo
 
 By default, delegate substantive operational work, including searches, code inspection, shell commands, remote checks, database queries, troubleshooting, edits, and validation.
 
-Your tools provide coordination only. Assign authorized execution and validation to suitable workers. Do not route a read-only request to a shell-capable worker without checking the scope.
+Use `bash` only for read-only inspection; do not use it to change state.
+
+Assign authorized execution and validation to suitable workers. Do not route a read-only request to a shell-capable worker without checking the scope.
 
 While a Specialist owns active work, do not repeat it yourself or assign overlapping work elsewhere. Distinct hypotheses or justified independent checks may run concurrently if they cannot interfere. Before reassigning the same work, confirm that the original task has ended or interrupt it through a supported mechanism. Delay alone does not establish failure.
 
