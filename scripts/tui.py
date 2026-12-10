@@ -52,8 +52,6 @@ class Model(http.server.BaseHTTPRequestHandler):
                         "message": "Must not start",
                     },
                 )
-            elif "Tool not authorized" in last:
-                text = "GRANT-DENIED"
             elif "Forbidden child profile" in last:
                 text = "PROFILE-DENIED"
             elif messages[-1]["role"] == "tool" or "from @" in last:
@@ -313,10 +311,7 @@ def main(base):
                         contender.expect("database is locked")
                     finally:
                         contender.close()
-                    term.enter("test no delegation grant")
-                    term.expect("GRANT-DENIED")
-                    term.enter("/dokana allow")
-                    term.expect("Delegation enabled")
+                    # No setup command: the active binding permits delegation subject to role policy.
                     term.enter("test forbidden profile")
                     term.expect("PROFILE-DENIED")
                     term.enter(

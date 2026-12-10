@@ -9,9 +9,9 @@ The single bundled catalog uses the models and thinking levels from the
 [OpenCode Dokana defaults](https://github.com/MrCh1ppy/opencode-dokana/blob/2dde14a82bb203091c1578db715e800c7ef2895d/opencode-dokana.default.toml),
 with prompts adapted to Pi's asynchronous messaging. Jester delegates only to
 Alfred; Alfred can delegate to Oracle, Explorer, Low Worker, Medium Worker and
-Frontend Worker. Deep Worker is defined but not on any spawn allowlist: Pi's
-`/dokana allow` grants delegation for the current binding, not per-call approval
-for Deep Worker. Pi does not implement OpenCode's external-directory or skill policies.
+Frontend Worker. Deep Worker is defined but not on any spawn allowlist, so the
+bundled catalog does not permit delegating to it. Pi does not implement OpenCode's
+external-directory or skill policies.
 
 Each profile declares built-in `tools` and `capabilities`: which profile names
 it can spawn, whether it can message its `parent` or a direct `child`, and

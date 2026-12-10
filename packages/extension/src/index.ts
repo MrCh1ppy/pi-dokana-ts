@@ -44,21 +44,19 @@ export default function dokana(pi: ExtensionAPI, openEngine = openBoundEngine): 
   const state = process.env['PI_DOKANA_STATE_DIR'] ?? join(agentDir, 'dokana');
   if (!isAbsolute(state)) throw new Error('PI_DOKANA_STATE_DIR must be absolute');
   let engine: ReturnType<typeof openBoundEngine> | undefined;
-  let approved = false,
-    diagnostic = 'not bound';
+  let diagnostic = 'not bound';
   let binding: symbol | undefined;
   let run: symbol | undefined;
   const calls = new Map<string, symbol>();
-  const allowed = () => {
-    if (!engine || !approved)
-      throw new Error(`No delegation grant: ${diagnostic}. A human may run /dokana allow.`);
+  const controls = () => {
+    if (!engine) throw new Error(`Dokana unavailable: ${diagnostic}`);
     return engine.controls;
   };
   const tools = agentTools(
     {
-      spawn: (profile, message) => allowed().spawn(profile, message),
-      send: (target, text) => allowed().send(target, text),
-      stop: (target) => allowed().stop(target),
+      spawn: (profile, message) => controls().spawn(profile, message),
+      send: (target, text) => controls().send(target, text),
+      stop: (target) => controls().stop(target),
     },
     roles.root.capabilities,
     undefined,
@@ -74,7 +72,6 @@ export default function dokana(pi: ExtensionAPI, openEngine = openBoundEngine): 
   };
 
   async function close() {
-    approved = false;
     binding = undefined;
     run = undefined;
     calls.clear();
@@ -194,7 +191,7 @@ export default function dokana(pi: ExtensionAPI, openEngine = openBoundEngine): 
       }
       diagnostic = 'bound';
       pi.setActiveTools(names);
-      ctx.ui.notify(`Dokana ready: ${roles.root.name}. /dokana allow enables delegation.`, 'info');
+      ctx.ui.notify(`Dokana ready: ${roles.root.name}.`, 'info');
       if (reviewWarning) ctx.ui.notify(reviewWarning, 'warning');
       publish('bound', { root, branch: instance.branch, profile: roles.root.name });
     } catch (error) {
@@ -212,7 +209,7 @@ export default function dokana(pi: ExtensionAPI, openEngine = openBoundEngine): 
     run = binding;
   });
   pi.on('tool_call', (e) => {
-    if (!binding || run !== binding || !names.includes(e.toolName) || !approved)
+    if (!binding || run !== binding || !names.includes(e.toolName))
       return { block: true, reason: 'Tool not authorized in this binding' };
     calls.set(e.toolCallId, binding);
     return undefined;
@@ -249,14 +246,11 @@ export default function dokana(pi: ExtensionAPI, openEngine = openBoundEngine): 
     run = undefined;
   });
   pi.registerCommand('dokana', {
-    description: 'allow | inspect | retry ID reason | abandon ID reason',
+    description: 'inspect | retry ID reason | abandon ID reason',
     handler: (args, ctx) => {
       const [cmd, id, ...reason] = args.trim().split(/\s+/u);
       if (!engine) ctx.ui.notify(diagnostic, 'warning');
-      else if (cmd === 'allow') {
-        approved = true;
-        ctx.ui.notify('Delegation enabled for this binding', 'info');
-      } else if ((cmd === 'retry' || cmd === 'abandon') && id) {
+      else if ((cmd === 'retry' || cmd === 'abandon') && id) {
         engine.decide(messageId(id), cmd, reason.join(' '));
         ctx.ui.notify(`Decision recorded: ${id}`, 'info');
       } else ctx.ui.notify(JSON.stringify(engine.snapshot()), 'info');
