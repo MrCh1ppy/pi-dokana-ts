@@ -19,6 +19,10 @@ import time
 
 
 ROOT = Path(__file__).resolve().parents[1]
+DIRECT = os.environ.get("DOKANA_TEST_DIRECT_ALFRED") == "1"
+ENTRY = "alfred" if DIRECT else "jester"
+CHILD = "explorer" if DIRECT else "alfred"
+REPORT = "EXPLORER-EVIDENCE" if DIRECT else "ALFRED-EVIDENCE"
 
 
 class Model(http.server.BaseHTTPRequestHandler):
@@ -27,30 +31,38 @@ class Model(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        assert body["model"] == "fixture"
         messages = body["messages"]
         prompt = str(messages[0]["content"])
         last = str(messages[-1]["content"])
         names = sorted(t["function"]["name"] for t in body.get("tools", []))
         name, args, text = None, {}, None
-        if "You are Jester" in prompt:
+        if ("You are Alfred" if DIRECT else "You are Jester") in prompt:
             assert names == ["send_message", "spawn_agent", "stop_agent"], names
             if "resume verification" in last:
                 assert any("HANDOFF-COMPLETE" in str(m["content"]) for m in messages[:-1])
                 text = "RESUME-VERIFIED"
-            elif "ALFRED-EVIDENCE" in last:
+            elif REPORT in last:
                 text = "HANDOFF-COMPLETE"
             elif "test forbidden profile" in last:
-                name, args = "spawn_agent", {"profile": "explorer", "message": "Must not start"}
+                name, args = (
+                    "spawn_agent",
+                    {
+                        "profile": "deep-worker" if DIRECT else "explorer",
+                        "message": "Must not start",
+                    },
+                )
             elif "Forbidden child profile" in last:
                 text = "PROFILE-DENIED"
             elif messages[-1]["role"] == "tool" or "Agent report from" in last:
-                text = "Waiting for Alfred."
+                text = f"Waiting for {CHILD}."
             else:
                 name, args = (
                     "spawn_agent",
-                    {"profile": "alfred", "message": "Investigate evidence.txt read-only."},
+                    {"profile": CHILD, "message": "Investigate evidence.txt read-only."},
                 )
         elif "You are Alfred" in prompt:
+            assert names == ["send_message", "spawn_agent", "stop_agent"], names
             if "EXPLORER-EVIDENCE" in last:
                 text = "ALFRED-EVIDENCE"
             elif messages[-1]["role"] == "tool":
@@ -61,7 +73,7 @@ class Model(http.server.BaseHTTPRequestHandler):
                     {"profile": "explorer", "message": "Read evidence.txt, do not modify it."},
                 )
         else:
-            assert "You are Explorer" in prompt and names == [
+            assert "You are the Explorer" in prompt and names == [
                 "find",
                 "grep",
                 "ls",
@@ -225,7 +237,8 @@ def main(base):
     )
     subprocess.run(["npm", "ls", "@earendil-works/pi-coding-agent"], env=env, cwd=app, check=True)
     extension = app / "node_modules/@dokana/extension"
-    assert (extension / "dist/agents/catalog.json").is_file() and not extension.is_symlink()
+    bundled = extension / "dist/agents"
+    assert (bundled / "catalog.json").is_file() and not extension.is_symlink()
     server = ModelServer(("127.0.0.1", 0), Model)
     server.errors, server.signal = os.pipe()
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -250,6 +263,18 @@ def main(base):
     os.mkfifo(fifo)
     pipe = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
     env.update(DOKANA_TEST_ROOT=str(base / "root.jsonl"), DOKANA_TEST_EVENTS=str(fifo))
+    # Keep the installed prompts, root selection and permissions; use only the loopback model.
+    assets = base / "fixture-assets"
+    shutil.copytree(bundled, assets)
+    catalog = assets / "catalog.json"
+    config = json.loads(catalog.read_text())
+    for role in config["profiles"].values():
+        role["model"] = {"provider": "local", "id": "fixture"}
+        role["thinking"] = "off"
+    catalog.write_text(json.dumps(config))
+    env["PI_DOKANA_ASSETS"] = str(assets)
+    if DIRECT:
+        env["PI_DOKANA_CONFIG"] = str(bundled / "direct-alfred.json")
     settings = {
         "packages": [str(extension)],
         "defaultProvider": "local",
@@ -277,7 +302,7 @@ def main(base):
                 term.expect("Set steeringMode: all")
             else:
                 initial = term.bound(pipe)
-                assert initial["branch"] is None
+                assert initial["profile"] == ENTRY and initial["branch"] is None
                 term.expect("Dokana ready" if phase == "delegate" else "HANDOFF-COMPLETE")
                 if phase == "delegate":
                     original = initial["root"]
@@ -292,7 +317,7 @@ def main(base):
                     term.enter(
                         "Authorized read-only investigation of evidence.txt via Alfred and Explorer"
                     )
-                    term.expect("ALFRED-EVIDENCE")
+                    term.expect(REPORT)
                     term.expect("HANDOFF-COMPLETE")
                 else:
                     assert initial["root"] == original
@@ -301,6 +326,7 @@ def main(base):
                     for nav in ("reload", "fork", "new", "switch", "tree", "reload"):
                         term.enter("/fixture-nav " + nav)
                         binding = term.bound(pipe)
+                        assert binding["profile"] == ENTRY
                         if nav in ("fork", "new"):
                             assert binding["root"] != original
                         else:
@@ -320,7 +346,7 @@ def main(base):
         for e in entries
         if e["type"] == "custom_message"
         and e["customType"] == "dokana"
-        and e["details"]["text"] == "ALFRED-EVIDENCE"
+        and e["details"]["text"] == REPORT
     ]
     assert len(replies) == 1 and replies[0]["display"]
     for path in (base / "state").glob("*.sqlite"):
@@ -330,7 +356,9 @@ def main(base):
                 "select profile,history from sessions where parent is not null"
             ).fetchall()
             if scope == (original, None):
-                assert sorted(p for p, _ in sessions) == ["alfred", "explorer"]
+                assert sorted(p for p, _ in sessions) == (
+                    ["explorer"] if DIRECT else ["alfred", "explorer"]
+                )
                 assert db.execute(
                     "select count(*) from messages where state!='done'"
                 ).fetchone() == (0,)
@@ -340,7 +368,7 @@ def main(base):
             else:
                 assert not sessions
     print(
-        "Root JSONL: one displayed Alfred conclusion; resumed same file. No provider credentials used."
+        f"Root JSONL: one displayed {CHILD} conclusion; resumed same file. No provider credentials used."
     )
     server.shutdown()
     os.close(server.errors)

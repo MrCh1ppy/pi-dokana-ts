@@ -101,10 +101,12 @@ export default function dokana(pi: ExtensionAPI): void {
       requireAll();
       mkdirSync(state, { recursive: true, mode: 0o700 });
       const root = sessionId(sm.getSessionId());
+      // Setting an explicit model can append a model_change entry before the writer lock.
+      // Remember the navigation target now, but only append the anchor under that lock.
+      const needsAnchor = tree && sm.getEntries().some((e) => e.parentId === sm.getLeafId());
       const activeBranch = () => {
         const anchorType = 'dokana.branch';
-        if (tree && sm.getEntries().some((e) => e.parentId === sm.getLeafId()))
-          pi.appendEntry(anchorType, root);
+        if (needsAnchor) pi.appendEntry(anchorType, root);
         return (
           sm
             .getBranch()
