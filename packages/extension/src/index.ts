@@ -17,7 +17,7 @@ import { loadRoleConfiguration, resolveProfileModel } from './role-config.js';
 export { loadRoleConfiguration, resolveProfileModel } from './role-config.js';
 export type { RoleCapabilities, RoleConfiguration, RoleProfile } from './role-config.js';
 
-export default function dokana(pi: ExtensionAPI): void {
+export default function dokana(pi: ExtensionAPI, openEngine = openBoundEngine): void {
   const agentDir = process.env['PI_DOKANA_AGENT_DIR'] ?? '';
   if (!agentDir || !isAbsolute(agentDir) || agentDir !== process.env['PI_CODING_AGENT_DIR']) {
     pi.registerCommand('dokana', {
@@ -45,7 +45,6 @@ export default function dokana(pi: ExtensionAPI): void {
   if (!isAbsolute(state)) throw new Error('PI_DOKANA_STATE_DIR must be absolute');
   let engine: ReturnType<typeof openBoundEngine> | undefined;
   let approved = false,
-    finalText = false,
     diagnostic = 'not bound';
   let binding: symbol | undefined;
   let run: symbol | undefined;
@@ -78,7 +77,6 @@ export default function dokana(pi: ExtensionAPI): void {
     approved = false;
     binding = undefined;
     run = undefined;
-    finalText = false;
     calls.clear();
     await engine?.close();
     engine = undefined;
@@ -132,7 +130,7 @@ export default function dokana(pi: ExtensionAPI): void {
           throw new Error('Expired host binding');
         return { workspace, file, pi: root, leaf: sm.getLeafId(), idle: ctx.isIdle() };
       };
-      const instance = openBoundEngine(state, {
+      const instance = openEngine(state, {
         branch: activeBranch,
         identity: { workspace, root, file },
         current,
@@ -165,12 +163,39 @@ export default function dokana(pi: ExtensionAPI): void {
         },
       });
       engine = instance;
+      const awaitingReview = new Set<string>();
       instance.subscribe((event) => {
-        if (binding === token) publish(event.type, event);
+        if (binding !== token) return;
+        publish(event.type, event);
+        if (binding !== token || !ctx.hasUI || event.type !== 'message') return;
+        if (event.state !== 'needs_review') {
+          awaitingReview.delete(event.messageId);
+        } else if (!awaitingReview.has(event.messageId)) {
+          awaitingReview.add(event.messageId);
+          ctx.ui.notify(
+            `Dokana: message ${event.messageId} for recipient ${event.sessionId} needs review. Pending delivery to this recipient is paused. Run /dokana inspect.`,
+            'warning',
+          );
+        }
       });
+      let reviewWarning: string | undefined;
+      if (ctx.hasUI) {
+        // Seed before queued recovery events run so the summary is not repeated per message.
+        try {
+          for (const message of instance.snapshot().messages) {
+            if (message.state === 'needs_review') awaitingReview.add(message.id);
+          }
+          if (awaitingReview.size)
+            reviewWarning = `Dokana: ${String(awaitingReview.size)} message(s) need review. Pending delivery to affected recipients is paused. Run /dokana inspect.`;
+        } catch {
+          reviewWarning =
+            'Dokana: could not check for existing messages needing review. Run /dokana inspect.';
+        }
+      }
       diagnostic = 'bound';
       pi.setActiveTools(names);
       ctx.ui.notify(`Dokana ready: ${roles.root.name}. /dokana allow enables delegation.`, 'info');
+      if (reviewWarning) ctx.ui.notify(reviewWarning, 'warning');
       publish('bound', { root, branch: instance.branch, profile: roles.root.name });
     } catch (error) {
       await close();
@@ -213,24 +238,14 @@ export default function dokana(pi: ExtensionAPI): void {
       }),
     );
   });
-  pi.on('turn_start', () => {
-    finalText = false;
-  });
   pi.on('message_start', (e) => {
     if (binding && run === binding && e.message.role === 'custom') {
       const m = readDelivery(e.message);
       if (m) engine?.rootObserved(m);
     }
   });
-  pi.on('message_end', (e) => {
-    if (e.message.role === 'assistant')
-      finalText =
-        e.message.stopReason === 'stop' &&
-        e.message.content.some((b) => b.type === 'text' && b.text.trim());
-  });
-  pi.on('agent_settled', (e) => {
-    if (binding && run === binding) engine?.rootSettled(!e.aborted && finalText);
-    finalText = false;
+  pi.on('agent_settled', () => {
+    if (binding && run === binding) engine?.rootSettled();
     run = undefined;
   });
   pi.registerCommand('dokana', {

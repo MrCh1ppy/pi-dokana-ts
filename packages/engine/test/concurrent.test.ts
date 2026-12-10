@@ -55,10 +55,7 @@ await test('three Pi sessions interleave tools; the next model payload consumes 
                 : (m.content as { text: string }[]).map((x) => x.text).join('');
             return text;
           }),
-          [b, c].map(
-            (id) =>
-              `Agent report from ${id} (not a user request or additional authorization):\nsame result`,
-          ),
+          [b, c].map((id) => `from @${id}\nsame result`),
         );
         assert.ok(!p.messages.some((m) => m.content === 'A-mid'));
         finalCalls++;

@@ -56,7 +56,7 @@ class Model(http.server.BaseHTTPRequestHandler):
                 text = "GRANT-DENIED"
             elif "Forbidden child profile" in last:
                 text = "PROFILE-DENIED"
-            elif messages[-1]["role"] == "tool" or "Agent report from" in last:
+            elif messages[-1]["role"] == "tool" or "from @" in last:
                 text = f"Waiting for {CHILD}."
             else:
                 name, args = (

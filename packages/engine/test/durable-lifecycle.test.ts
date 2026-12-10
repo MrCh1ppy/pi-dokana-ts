@@ -213,7 +213,7 @@ await test('startup failure parks only its inbox; switch and normal shutdown nev
   assert.equal(before[0]?.state, 'needs_review');
   assert.equal(before[1]?.state, 'pending');
   await engine.close();
-  engine.rootSettled(true);
+  engine.rootSettled();
   const next = openEngine(options);
   try {
     assert.equal(calls, 1);

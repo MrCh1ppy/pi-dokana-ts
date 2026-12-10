@@ -73,32 +73,60 @@ export function startEngine(
       }
     });
   }
-  function branch(a: StoredActor, leaf?: string | null) {
+  // Only share parsed bytes within a synchronous batch without intervening host callbacks.
+  function historyBatch(): ReadHistory {
+    const files = new Map<string, { parsed: ReturnType<ReadHistory> } | { error: unknown }>();
+    return (file) => {
+      let snapshot = files.get(file);
+      if (!snapshot) {
+        try {
+          snapshot = { parsed: history(file) };
+        } catch (error) {
+          snapshot = { error };
+        }
+        files.set(file, snapshot);
+      }
+      if ('error' in snapshot) throw snapshot.error;
+      return snapshot.parsed;
+    };
+  }
+  function branch(a: StoredActor, leaf?: string | null, read = history) {
     if (!a.pi || !a.history) return undefined;
-    const tree = history(a.history, a.pi, scope.workspace, leaf);
+    const tree = read(a.history)?.project(a.pi, scope.workspace, leaf);
     if (a.cursor && !tree?.active.has(a.cursor)) throw new Error('Saved branch not active');
     return tree;
   }
-  function host() {
+  function host(read = history) {
     if (closed) throw new Error('Engine closed');
     const p = rootPosition();
     const a = actor(scope.root);
     if (!a) throw new Error('Missing root');
     // New sessions may not have a JSONL until their first assistant message.
     // A non-null saved anchor must always be provable, even before first delivery.
-    branch(a, p.leaf);
+    return { actor: a, position: p, tree: branch(a, p.leaf, read) };
   }
   function review(id: MessageId, reason: string) {
     journal.review(id, reason);
   }
-  function evidence(m: Letter) {
-    const a = actor(m.to);
+  interface EvidenceBatch {
+    root?: ReturnType<typeof host>;
+    childLeaf?: () => string | null | undefined;
+    read?: ReadHistory;
+  }
+  function evidence(m: Letter, batch?: EvidenceBatch) {
+    const view = m.to === scope.root ? batch?.root : undefined;
+    const a = view ? view.actor : actor(m.to);
     if (!a) throw new Error('Missing recipient');
     if ((m.attemptPi && a.pi !== m.attemptPi) || (m.attemptFile && a.history !== m.attemptFile))
       throw new Error('Attempt history identity changed');
-    const leaf =
-      m.to === scope.root ? rootPosition().leaf : slots.get(m.to)?.instance?.position?.().leaf;
-    const tree = branch(a, leaf);
+    const leaf = view
+      ? view.position.leaf
+      : m.to === scope.root
+        ? rootPosition().leaf
+        : batch?.childLeaf
+          ? batch.childLeaf()
+          : slots.get(m.to)?.instance?.position?.().leaf;
+    const tree = view ? view.tree : branch(a, leaf, batch?.read);
     if (m.to === scope.root) {
       if (m.acceptedLeaf === null) return 'unknown acceptance branch';
       for (const anchor of [m.acceptedLeaf, m.anchor]) {
@@ -113,11 +141,13 @@ export function startEngine(
     }
     return tree?.evidence(m, m.anchor) ?? 'no JSONL';
   }
-  function diagnose(m: Letter) {
+  const historyError = (err: unknown) =>
+    err instanceof Error ? err.message : 'Unreadable history';
+  function diagnose(m: Letter, batch?: EvidenceBatch) {
     try {
-      return evidence(m);
+      return evidence(m, batch);
     } catch (err) {
-      return err instanceof Error ? err.message : 'Unreadable history';
+      return historyError(err);
     }
   }
   const inbox = (id: SessionId) => journal.inbox(id);
@@ -196,11 +226,13 @@ export function startEngine(
       host();
       const pos = slot.instance?.position?.();
       if (!pos) throw new Error('Missing Pi position');
+      const { leaf } = pos;
+      const batch = { childLeaf: () => leaf, read: historyBatch() };
       for (const m of inbox(a.id).filter((m) => ids.includes(m.id))) {
-        if (evidence(m) !== 'written to context')
+        if (evidence(m, batch) !== 'written to context')
           throw new Error('Settlement lacks matching history');
       }
-      journal.settle(a, ids, body, pos.leaf);
+      journal.settle(a, ids, body, leaf);
       if (body && a.parent) wake(a.parent);
     } catch (error) {
       for (const id of ids) review(id, 'Settlement not proven');
@@ -223,10 +255,20 @@ export function startEngine(
       const m = next(id),
         a = actor(id);
       if (!m || !a || a.stopped) return;
+      let rejectedProof: string | undefined;
       try {
         host();
-        const prior = evidence(m);
-        if (prior !== 'not in history' && prior !== 'no JSONL') throw new Error(prior);
+        let prior: string;
+        try {
+          prior = evidence(m);
+        } catch (err) {
+          rejectedProof = historyError(err);
+          throw err;
+        }
+        if (prior !== 'not in history' && prior !== 'no JSONL') {
+          rejectedProof = prior;
+          throw new Error(prior);
+        }
         let slot = slots.get(id);
         if (id !== scope.root && !slot) {
           if (!a.parent) throw new Error('Missing child parent');
@@ -248,10 +290,28 @@ export function startEngine(
               async function afterAdmission() {
                 while (valid() && tasks.has(id)) await tasks.get(id);
                 if (valid() && fresh.instance?.idle() && !next(id)) {
+                  let position:
+                    | { leaf: string | null | undefined }
+                    | { error: unknown }
+                    | undefined;
+                  const batch = {
+                    read: historyBatch(),
+                    childLeaf() {
+                      if (!position) {
+                        try {
+                          position = { leaf: fresh.instance?.position?.().leaf };
+                        } catch (error) {
+                          position = { error };
+                        }
+                      }
+                      if ('error' in position) throw position.error;
+                      return position.leaf;
+                    },
+                  };
                   for (const m of inbox(id).filter(
                     (x) => x.state === 'attempted' || x.state === 'context',
                   ))
-                    review(m.id, `Idle without settlement; ${diagnose(m)}`);
+                    review(m.id, `Idle without settlement; ${diagnose(m, batch)}`);
                   await release(id);
                 }
               }
@@ -294,7 +354,7 @@ export function startEngine(
         if (active()) {
           review(
             m.id,
-            `${err instanceof Error ? err.name + ': ' + err.message : 'Delivery failed'}; ${diagnose(m)}`,
+            `${err instanceof Error ? err.name + ': ' + err.message : 'Delivery failed'}; ${rejectedProof ?? diagnose(m)}`,
           );
           for (const other of inbox(id).filter(
             (x) => x.state === 'attempted' || x.state === 'context',
@@ -321,10 +381,11 @@ export function startEngine(
     });
   }
   try {
-    host();
+    const read = historyBatch();
+    const batch = { root: host(read), read };
     for (const m of journal.letters()) {
       if (m.state === 'attempted' || m.state === 'context')
-        review(m.id, `Interrupted; ${diagnose(m)}; completion unknown`);
+        review(m.id, `Interrupted; ${diagnose(m, batch)}; completion unknown`);
     }
     const recipients = new Set(
       journal
@@ -361,18 +422,18 @@ export function startEngine(
       if (message.to !== scope.root) return;
       journal.observe(message.id, scope.root, message);
     },
-    rootSettled(success: boolean) {
+    rootSettled() {
       if (closed) return;
-      host();
-      const a = actor(scope.root);
-      if (!a) throw new Error('Missing root');
+      const view = host();
+      const batch = { root: view };
       const ids: MessageId[] = [];
-      for (const m of inbox(a.id).filter((x) => x.state === 'context')) {
-        if (evidence(m) === 'written to context') {
+      for (const m of inbox(view.actor.id).filter((x) => x.state === 'context')) {
+        const proof = evidence(m, batch);
+        if (proof === 'written to context') {
           ids.push(m.id);
-        } else review(m.id, `Unproven root settlement; ${diagnose(m)}`);
+        } else review(m.id, `Unproven root settlement; ${proof}`);
       }
-      journal.settle(a, ids, success ? 'root settled' : undefined, rootPosition().leaf);
+      if (ids.length) journal.settle(view.actor, ids, 'root settled', view.position.leaf);
     },
     decide(id: MessageId, choice: 'retry' | 'abandon', reason: string) {
       host();

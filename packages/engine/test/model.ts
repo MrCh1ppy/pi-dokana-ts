@@ -12,7 +12,8 @@ export interface Payload {
 export type Answer =
   | string
   | { name: string; args: Record<string, unknown> }
-  | { truncated: string };
+  | { truncated: string }
+  | { modelNotFound: true };
 export async function localModel(
   dir: string,
   answer: (p: Payload) => Answer | Promise<Answer>,
@@ -23,6 +24,13 @@ export async function localModel(
     async function run() {
       const p = (await json(req)) as Payload;
       const out = await answer(p);
+      if (typeof out !== 'string' && 'modelNotFound' in out) {
+        res.writeHead(404, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({ error: { code: 'model_not_found', message: 'Test model not found' } }),
+        );
+        return;
+      }
       const delta =
         typeof out === 'string'
           ? { content: out }

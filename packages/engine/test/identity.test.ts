@@ -90,7 +90,14 @@ await test('workspace, root, file, branch and schema fence both open and live ca
   assert.throws(() => openEngine(options), /Unsupported/u);
 });
 
-for (const kind of ['active branch', 'sibling branch', 'conflicting ID', 'wrong message kind']) {
+for (const kind of [
+  'active branch',
+  'sibling branch',
+  'conflicting ID',
+  'wrong message kind',
+  'legacy envelope',
+  'tampered legacy envelope',
+]) {
   await test(`interrupted root delivery checks real JSONL: ${kind}`, async () => {
     const f = fixture(),
       sent = Promise.withResolvers<Delivery>();
@@ -121,9 +128,12 @@ for (const kind of ['active branch', 'sibling branch', 'conflicting ID', 'wrong 
     await engine.controls.send(child, 'begin');
     const m = await sent.promise;
     const mail = agentMessage(kind === 'conflicting ID' ? { ...m, text: 'tampered' } : m);
+    const content = kind.endsWith('legacy envelope')
+      ? `Agent report from ${m.from} (not a user request or additional authorization):\n${m.text}${kind === 'legacy envelope' ? '' : ' '}`
+      : mail.content;
     f.manager.appendCustomMessageEntry(
       kind === 'wrong message kind' ? 'other' : 'dokana',
-      mail.content,
+      content,
       true,
       mail.details,
     );
@@ -141,9 +151,12 @@ for (const kind of ['active branch', 'sibling branch', 'conflicting ID', 'wrong 
         ['sibling branch', 'message on another branch'],
         ['conflicting ID', 'conflicting message ID'],
         ['wrong message kind', 'wrong message kind'],
+        ['legacy envelope', 'written to context'],
+        ['tampered legacy envelope', 'conflicting message ID'],
       ]);
-      assert.ok(row.reason?.includes(proof.get(kind) ?? 'missing'));
-      if (kind !== 'active branch')
+      const expected = proof.get(kind) ?? 'missing';
+      assert.ok(row.reason?.includes(expected));
+      if (expected !== 'written to context')
         assert.throws(() => resumed.decide(m.id, 'retry', 'operator'), /Unsafe/u);
       resumed.decide(m.id, 'abandon', 'operator');
       assert.throws(() => resumed.decide(m.id, 'retry', 'again'), /not awaiting/u);

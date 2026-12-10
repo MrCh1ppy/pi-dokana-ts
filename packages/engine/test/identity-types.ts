@@ -16,3 +16,7 @@ export type IdentityContract = [
   Check<Distinct<Parameters<Controls['send']>[0], Delivery['id']>>,
   Check<Distinct<Parameters<ReturnType<typeof openEngine>['decide']>[0], Actor['id']>>,
 ];
+
+export type RootSettlementContract = Check<
+  Parameters<ReturnType<typeof openEngine>['rootSettled']> extends [] ? true : false
+>;

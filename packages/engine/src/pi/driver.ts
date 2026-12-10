@@ -2,7 +2,6 @@ import { access } from 'node:fs/promises';
 import { Type } from 'typebox';
 import {
   createAgentSession,
-  DefaultResourceLoader,
   defineTool,
   SessionManager,
   SettingsManager,
@@ -16,6 +15,7 @@ import {
   type SessionId,
 } from '../core/engine.js';
 import { agentMessage, readDelivery } from '../core/mail.js';
+import { childResourceLoader } from './child-resources.js';
 
 export interface ToolPolicy {
   spawnProfiles: readonly string[];
@@ -97,7 +97,7 @@ export function piDriver(
   },
 ): OpenInstance {
   return async (actor, controls, events) => {
-    const { cwd, agentDir, sessionDir } = options;
+    const { cwd, sessionDir } = options;
     const config = options.configure?.(actor);
     if (actor.history) await access(actor.history); // SessionManager.open can create a missing file.
     const manager = actor.history
@@ -106,20 +106,9 @@ export function piDriver(
     const history = manager.getSessionFile();
     if (!history) throw new Error('Missing Pi session path');
     const settingsManager = SettingsManager.inMemory({ steeringMode: 'all' });
-    const resourceLoader = new DefaultResourceLoader({
-      cwd,
-      agentDir,
-      settingsManager,
-      noExtensions: true,
-      disabledBuiltinExtensions: ['mcp', 'codemode'],
-      noSkills: true,
-      noPromptTemplates: true,
-      noThemes: true,
-      noContextFiles: true,
-      systemPrompt: `Your address is ${actor.id}. Your final answer goes to your parent ${actor.parent}.\n${config?.prompt ?? ''}`,
-      appendSystemPrompt: [],
-    });
-    await resourceLoader.reload();
+    const resourceLoader = childResourceLoader(
+      `Your address is ${actor.id}. Your final answer goes to your parent ${actor.parent}.\n${config?.prompt ?? ''}`,
+    );
     const customTools = [
       ...agentTools(
         controls,

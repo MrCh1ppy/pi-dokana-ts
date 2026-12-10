@@ -68,7 +68,7 @@ const engine = openEngine({
     const mail = agentMessage(m);
     root.appendCustomMessageEntry('dokana', mail.content, true, mail.details);
     engine.rootObserved(m);
-    engine.rootSettled(true);
+    engine.rootSettled();
     signal('received');
   },
   onError(err) {

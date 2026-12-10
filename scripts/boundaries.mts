@@ -20,6 +20,22 @@ function violations(workspace: Workspace, filename: string, text: string): strin
   const errors: string[] = [];
 
   function check(specifier: string): void {
+    // This white-box test counts real history reads through startEngine without a public test hook.
+    if (
+      workspace === 'engine' &&
+      filename === 'test/root.test.ts' &&
+      (specifier === '../dist/core/durable.js' ||
+        specifier === '../dist/pi/history.js' ||
+        specifier === '../dist/sqlite/journal.js')
+    )
+      return;
+    // This white-box test exercises the real child resource loader without a public test hook.
+    if (
+      workspace === 'engine' &&
+      filename === 'test/child-resources.test.ts' &&
+      specifier === '../dist/pi/child-resources.js'
+    )
+      return;
     if (specifier.startsWith('./') || specifier.startsWith('../')) {
       const path = relative(allowedDir, resolve(from, '..', specifier));
       const layer = filename.split('/')[1];

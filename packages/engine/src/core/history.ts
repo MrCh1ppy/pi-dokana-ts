@@ -4,15 +4,14 @@ export interface Position {
   pi: SessionId;
   leaf: string | null;
 }
-export type ReadHistory = (
-  file: string,
-  pi: SessionId,
-  workspace: string,
-  leaf?: string | null,
-) =>
-  | {
-      active: ReadonlySet<string>;
-      linear: boolean;
-      evidence(m: Delivery, anchor: string | null): string;
-    }
-  | undefined;
+export interface HistoryTree {
+  active: ReadonlySet<string>;
+  linear: boolean;
+  evidence(m: Delivery, anchor: string | null): string;
+}
+
+export interface ParsedHistory {
+  project(pi: SessionId, workspace: string, leaf?: string | null): HistoryTree;
+}
+
+export type ReadHistory = (file: string) => ParsedHistory | undefined;

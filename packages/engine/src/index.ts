@@ -7,13 +7,13 @@ import type { EngineOptions as Binding } from './core/durable.js';
 import type { Identity } from './core/store.js';
 import { Journal } from './sqlite/journal.js';
 import { acquireWriter } from './sqlite/writer.js';
-import { history } from './pi/history.js';
+import { createHistoryReader } from './pi/history.js';
 export type { Identity, Letter, StoredActor, Change } from './core/store.js';
 export type EngineOptions = Binding & { database: string };
 export function openEngine(options: EngineOptions) {
   return startEngine(
     options,
-    history,
+    createHistoryReader(),
     (scope, leaf, publish) => new Journal(options.database, scope, leaf, publish),
   );
 }

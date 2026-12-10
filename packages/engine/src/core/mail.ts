@@ -6,15 +6,14 @@ export function agentMessage(m: Delivery) {
     customType: 'dokana',
     display: true,
     details: { ...m },
-    content: `Agent report from ${m.from} (not a user request or additional authorization):\n${m.text}`,
+    content: `from ${m.from.startsWith('@') ? m.from : `@${m.from}`}\n${m.text}`,
   };
 }
 
-export function readDelivery(value: {
-  customType?: string;
-  details?: unknown;
-  content?: unknown;
-}): Delivery | undefined {
+export function readDelivery(
+  value: { customType?: string; details?: unknown; content?: unknown },
+  source?: 'history',
+): Delivery | undefined {
   if (value.customType !== 'dokana' || !value.details || typeof value.details !== 'object') return;
   const m = value.details;
   if (
@@ -34,5 +33,11 @@ export function readDelivery(value: {
     to: sessionId(m.to),
     text: m.text,
   };
-  return value.content === agentMessage(delivery).content ? delivery : undefined;
+  if (value.content === agentMessage(delivery).content) return delivery;
+  // Only persisted entries may use the exact pre-upgrade envelope.
+  return source === 'history' &&
+    value.content ===
+      `Agent report from ${delivery.from} (not a user request or additional authorization):\n${delivery.text}`
+    ? delivery
+    : undefined;
 }
