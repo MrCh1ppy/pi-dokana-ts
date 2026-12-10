@@ -36,7 +36,7 @@ Configure your model in this private agent directory (e.g. `models.json` for a l
 
 ## Operate
 
-- `/dokana allow` grants delegation for the current binding. State the actual task and limits separately. Reload, session replacement and branch navigation revoke the grant. The bundled profiles cannot mutate files or invoke a shell. Model tool restrictions are **not** an OS sandbox; install only trusted extensions and profiles.
+- Delegation tools are available according to the active binding's role capabilities. State the actual task and limits in your request; tool availability is not user authorization. The bundled profiles cannot mutate files or invoke a shell. Model tool restrictions are **not** an OS sandbox; install only trusted extensions and profiles.
 - The model tools are `spawn_agent(profile,message)`, `send_message(target,content)` and `stop_agent(target)`. A child and its initial message are committed together. Caller identity comes from the binding, not arguments. Stop a direct child only after its descendants have stopped; a refusal lists the blocking IDs and does not cancel anyone. Relayed text cannot run a human command.
 - `/dokana inspect` shows logical addresses, parentage, messages, attempts and review IDs. `/dokana retry ID reason` and `/dokana abandon ID reason` are human decisions. Inspect the history and possible effects first: retry creates a new ID and **can repeat external effects**. A review blocks only its recipient's inbox.
 - `PI_DOKANA_ASSETS` selects a trusted catalog/prompt directory. `PI_DOKANA_CONFIG` selects a root JSON file, for example the installed `dist/agents/direct-alfred.json`. Use absolute paths. See [role configuration](agents/README.md).
