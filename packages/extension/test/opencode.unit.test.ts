@@ -6,21 +6,22 @@ await test('packaged OpenCode preset preserves both entry points and specialist 
   const assetsDir = new URL('../dist/agents/opencode/', import.meta.url);
   const preset = loadRoleConfiguration({ assetsDir });
   const root = preset.root;
-  const direct = loadRoleConfiguration({
+  const optional = loadRoleConfiguration({
     assetsDir,
-    rootConfig: new URL('direct-alfred.json', assetsDir),
+    rootConfig: new URL('jester.json', assetsDir),
   });
-  assert.equal(root.name, 'jester');
-  assert.deepEqual(root.capabilities.spawnProfiles, ['alfred']);
-  assert.deepEqual(direct.root, preset.getProfile('alfred'));
-  assert.deepEqual(direct.root.capabilities.spawnProfiles, [
+  assert.equal(root.name, 'alfred');
+  assert.equal(optional.root.name, 'jester');
+  assert.deepEqual(optional.root.capabilities.spawnProfiles, ['alfred']);
+  assert.deepEqual(root, preset.getProfile('alfred'));
+  assert.deepEqual(root.capabilities.spawnProfiles, [
     'oracle',
     'explorer',
     'low-worker',
     'medium-worker',
     'frontend-worker',
   ]);
-  for (const role of [root, direct.root]) assert.deepEqual(role.tools, []);
+  for (const role of [root, optional.root]) assert.deepEqual(role.tools, []);
   for (const id of [
     'oracle',
     'explorer',

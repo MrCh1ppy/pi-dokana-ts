@@ -58,11 +58,10 @@ unset PI_DOKANA_CONFIG
 Save the resulting absolute path for subsequent launches. Match the provider names and model IDs in the private catalog to your Pi registry before starting. Configure credentials separately in Pi. Unknown explicit model pairs fail at selection. Provider support for thinking levels varies.
 
 ```sh
-# Run from the intended workspace. Choose one entry point per session file.
-"$DOKANA_APP/node_modules/.bin/pi" --session "$DOKANA_APP/opencode-jester.jsonl"
-PI_DOKANA_CONFIG="$PI_DOKANA_ASSETS/direct-alfred.json" "$DOKANA_APP/node_modules/.bin/pi" --session "$DOKANA_APP/opencode-alfred.jsonl"
+# Run from the intended workspace. This preset opens Alfred directly.
+"$DOKANA_APP/node_modules/.bin/pi" --session "$DOKANA_APP/opencode-alfred.jsonl"
 ```
 
-Jester delegates to Alfred. Alfred can call Oracle, Explorer, Low Worker, Medium Worker and Frontend Worker. Both coordinators have only collaboration tools. Oracle and Explorer use read, grep, find and ls. Workers also have edit, write and bash. These tools can change the host. Use a trusted workspace and isolate the process where needed. Pi does not reproduce OpenCode's external-directory or skill policies here.
+Alfred is the default and cannot spawn Jester. To opt into Jester later, set `PI_DOKANA_CONFIG="$PI_DOKANA_ASSETS/jester.json"` and start a separate session file. Jester delegates to Alfred. Alfred can call Oracle, Explorer, Low Worker, Medium Worker and Frontend Worker. Both coordinators have only collaboration tools. Oracle and Explorer use read, grep, find and ls. Workers also have edit, write and bash. These tools can change the host. Use a trusted workspace and isolate the process where needed. Pi does not reproduce OpenCode's external-directory or skill policies here.
 
 `/dokana allow` enables delegation for the current binding. It cannot enforce OpenCode's per-call approval for Deep Worker. The role is defined but excluded from Alfred's spawn list. Prompt instructions about scope do not enforce approvals. To return to the basic preset, unset `PI_DOKANA_ASSETS` and `PI_DOKANA_CONFIG` and restart with the original session file.
