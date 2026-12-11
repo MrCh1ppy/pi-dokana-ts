@@ -28,7 +28,7 @@ export type DokanaChange =
         | { type: 'text'; text: string }
         | { type: 'tool_start' | 'tool_end'; name: string; callId: string }
         | { type: 'run_start' }
-        | { type: 'run_end'; outcome: RunOutcome }
+        | { type: 'run_end'; outcome: RunOutcome; reason?: string }
         | { type: 'session_fault'; message: string }
       ))
   | { type: 'fault'; message: string };
@@ -40,6 +40,8 @@ export interface DokanaRun {
   /** The bounded tail of assistant text projected by this engine. */
   readonly text: string;
   readonly outcome?: RunOutcome;
+  /** A display-safe summary for a failed run, not the raw provider error. */
+  readonly reason?: string;
 }
 
 export interface DokanaInspection {

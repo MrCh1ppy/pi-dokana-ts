@@ -100,7 +100,7 @@ class Runtime {
       message: input.message,
     });
   }
-  settle(outcome: 'success' | 'cancelled') {
+  settle(outcome: 'success' | 'cancelled' | { error: string }) {
     const input = this.input;
     assert.ok(input);
     const { runId } = input;
@@ -110,7 +110,11 @@ class Runtime {
       point: this.point(),
       runId,
       aborted: outcome === 'cancelled',
-      ...(outcome === 'success' ? { body: 'actual result' } : {}),
+      ...(typeof outcome === 'object'
+        ? outcome
+        : outcome === 'success'
+          ? { body: 'actual result' }
+          : {}),
     });
     this.handlers.event({ type: 'idle', runId });
   }
@@ -302,7 +306,7 @@ await test('ordered observed/settled events, real result, and context ACK during
   );
 });
 
-await test('run_start resets consecutive runs on a retained worker generation', async (t) => {
+await test('failed runs publish a safe reason and the next run resets it on the same worker', async (t) => {
   const { open, runtimes } = fixture(t);
   const engine = await open();
   const root = runtimes[0];
@@ -312,11 +316,24 @@ await test('run_start resets consecutive runs on a retained worker generation', 
   await engine.prompt(engine.root, 'first');
   assert.ok(root.input);
   const first = root.input.runId;
+  assert.equal(
+    events.some((event) => event.type === 'run_end'),
+    false,
+  );
   root.handlers.event({ type: 'text', runId: first, delta: 'first output' });
-  root.settle('success');
+  root.settle({ error: 'Provider returned 401: Authorization: Bearer test-secret\n\u001b[2J' });
   await eventually(async () =>
     !(await engine.inspect()).busy.includes(engine.root) ? true : undefined,
   );
+  const ended = events.find((event) => event.type === 'run_end');
+  assert.ok(ended);
+  assert.equal(ended.outcome, 'failed');
+  assert.equal(ended.reason, 'Model turn failed');
+  const failed = (await engine.inspect()).runs.find((view) => view.sessionId === engine.root);
+  assert.ok(failed);
+  assert.equal(failed.outcome, ended.outcome);
+  assert.equal(failed.reason, ended.reason);
+  assert.doesNotMatch(JSON.stringify([events, failed]), /Authorization|test-secret|\\u001b/u);
   await engine.prompt(engine.root, 'second');
   assert.ok(root.input);
   const second = root.input.runId;
@@ -324,6 +341,7 @@ await test('run_start resets consecutive runs on a retained worker generation', 
   const active = (await engine.inspect()).runs.find((view) => view.sessionId === engine.root);
   assert.equal(active?.text, '');
   assert.equal(active.outcome, undefined);
+  assert.equal(active.reason, undefined);
   root.handlers.event({ type: 'text', runId: first, delta: 'stale' });
   root.handlers.event({ type: 'text', runId: second, delta: 'second output' });
   root.settle('success');
@@ -334,6 +352,10 @@ await test('run_start resets consecutive runs on a retained worker generation', 
     events.map((event) => event.type),
     ['run_start', 'text', 'run_end', 'run_start', 'text', 'run_end'],
   );
+  const succeeded = events.at(-1);
+  assert.equal(succeeded?.type, 'run_end');
+  assert.equal(succeeded.outcome, 'success');
+  assert.equal(succeeded.reason, undefined);
   assert.ok(
     events.every((event) => 'generation' in event && String(event.generation) === root.generation),
   );

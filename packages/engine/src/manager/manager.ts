@@ -77,6 +77,17 @@ interface Recipient {
 }
 
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
+// Provider error bodies can contain arbitrary request data. Only display known summaries.
+function turnFailure(error: string | undefined) {
+  switch (error) {
+    case 'No model selected':
+    case 'Model stopped: length':
+    case 'Session settled without a final assistant text':
+      return error;
+    default:
+      return 'Model turn failed';
+  }
+}
 const rejected = (message: string) => new RpcError(message, 'not-applied', 'DENIED');
 const knownRejection = (error: unknown) =>
   error instanceof RpcError && error.outcome === 'not-applied';
@@ -399,11 +410,12 @@ export async function startManager(
     publish({ type: 'run_start', sessionId: id, generation: run.generation });
     return run;
   }
-  function finish(id: SessionId, run: Run, outcome: RunOutcome) {
+  function finish(id: SessionId, run: Run, outcome: RunOutcome, reason?: string) {
     const view = runs.get(id);
     if (view?.generation !== run.generation || view.outcome) return;
-    runs.set(id, { ...view, outcome });
-    publish({ type: 'run_end', sessionId: id, generation: run.generation, outcome });
+    const completion = { outcome, ...(outcome === 'failed' && reason ? { reason } : {}) };
+    runs.set(id, { ...view, ...completion });
+    publish({ type: 'run_end', sessionId: id, generation: run.generation, ...completion });
   }
   async function submit(
     slot: Slot,
@@ -427,7 +439,7 @@ export async function startManager(
       if (owns(slot) && !prior && !run.ending) {
         delete slot.run;
         run.releaseIdle();
-        finish(id, run, 'failed');
+        finish(id, run, 'failed', 'Runtime rejected input admission');
       }
       throw error;
     }
@@ -501,12 +513,18 @@ export async function startManager(
             true,
           );
           if (!owns(slot)) return;
-          finish(id, run, outcome);
+          finish(id, run, outcome, outcome === 'failed' ? turnFailure(event.error) : undefined);
           if (recipientId) wake(recipientId);
           return;
         }
         case 'idle': {
-          if (!run.settled) finish(id, run, run.interrupted ? 'cancelled' : 'failed');
+          if (!run.settled)
+            finish(
+              id,
+              run,
+              run.interrupted ? 'cancelled' : 'failed',
+              'Idle without proven settlement',
+            );
           const at = run.lastPoint ?? (phase === 'closing' ? undefined : await position(slot));
           await write(() => storage.interrupt(id, 'Idle without proven settlement', at), true);
           if (!owns(slot)) return;
@@ -534,7 +552,7 @@ export async function startManager(
       generation: slot.generation,
       message: errorText(cause),
     });
-    if (run) finish(id, run, 'failed');
+    if (run) finish(id, run, 'failed', 'Runtime fault before run completion');
     void enqueue(id, async () => {
       await retired;
       if (phase !== 'open' && phase !== 'closing') return;

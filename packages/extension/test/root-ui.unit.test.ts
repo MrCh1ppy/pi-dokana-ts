@@ -142,6 +142,31 @@ await test(
 );
 
 await test(
+  'show the same failed-run reason live, on selection, and in /inspect',
+  { timeout: 5_000 },
+  async () => {
+    const reason = 'Model turn failed';
+    let view = snapshot;
+    const f = fixture({ inspect: () => Promise.resolve(view) });
+    await f.done('[selected] root-id');
+    f.enter('/select child-id');
+    await f.done('[selected] child-id');
+    f.emit(5, { type: 'run_end', sessionId: child, generation: 7, outcome: 'failed', reason });
+    const line = `[run-end child-id #7] failed: ${reason}`;
+    assert.equal(f.output().split(line).length - 1, 1);
+    view = {
+      ...snapshot,
+      runs: snapshot.runs.map((run) => ({ ...run, outcome: 'failed', reason })),
+    };
+    f.enter('/select child-id\n/inspect');
+    await f.done('[inspect-end]');
+    assert.equal(f.output().split(line).length - 1, 3);
+    f.enter('/quit');
+    assert.equal(await f.status, 0);
+  },
+);
+
+await test(
   'route input and interruption through the selected ID without blocking on model work',
   { timeout: 5_000 },
   async () => {

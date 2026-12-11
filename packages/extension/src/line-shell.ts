@@ -60,11 +60,17 @@ export async function runLineShell(engine: Dokana, entry: string, io: ShellIO): 
     io.error(`[fault] ${safe(message)}\n`);
     stop(true);
   }
+  function showRunEnd(run: DokanaRun) {
+    if (run.outcome)
+      print(
+        `[run-end ${run.sessionId} #${String(run.generation)}] ${run.outcome}${run.reason ? `: ${run.reason}` : ''}`,
+      );
+  }
   function showSelected() {
     print(`[selected] ${selected}`);
     const run = runs.get(selected);
     if (run?.text) print(`[text ${run.sessionId} #${String(run.generation)}] ${run.text}`);
-    if (run?.outcome) print(`[run-end ${run.sessionId} #${String(run.generation)}] ${run.outcome}`);
+    if (run) showRunEnd(run);
   }
   function currentRun(event: { sessionId: SessionId; generation: number }): DokanaRun | undefined {
     const previous = runs.get(event.sessionId);
@@ -118,9 +124,13 @@ export async function runLineShell(engine: Dokana, entry: string, io: ShellIO): 
       case 'run_end': {
         const run = currentRun(event);
         if (!run || run.outcome) break;
-        runs.set(event.sessionId, { ...run, outcome: event.outcome });
-        if (event.sessionId === selected)
-          print(`[run-end ${event.sessionId} #${String(event.generation)}] ${event.outcome}`);
+        const ended = {
+          ...run,
+          outcome: event.outcome,
+          ...(event.reason ? { reason: event.reason } : {}),
+        };
+        runs.set(event.sessionId, ended);
+        if (event.sessionId === selected) showRunEnd(ended);
         break;
       }
       case 'session':
@@ -153,6 +163,7 @@ export async function runLineShell(engine: Dokana, entry: string, io: ShellIO): 
       print(
         `[mail] ${mail.id} state=${mail.state} kind=${mail.kind} from=${mail.from} to=${mail.to} reason=${field(mail.reason)} text=${field(mail.text)}`,
       );
+    for (const run of view.runs) if (run.outcome === 'failed') showRunEnd(run);
     if (view.fault) print(`[inspect-fault] ${view.fault}`);
     print('[inspect-end]');
   }
