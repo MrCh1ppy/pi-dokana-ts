@@ -17,5 +17,7 @@ jobs:
           node-version-file: .nvmrc
           cache: npm
       - run: pipx install ruff==0.15.20
-      - run: npm ci
+      - run: npm ci --ignore-scripts
+      - run: npm run hosted-pi:apply
       - run: npm run check
+      - run: python3 scripts/tui.py --install-only

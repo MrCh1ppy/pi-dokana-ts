@@ -15,13 +15,16 @@ const engineTestImports = new Map<string, readonly string[]>([
   ['test/child-resources.test.ts', ['../dist/pi/child-resources.js']],
   ['test/rpc.transport.test.ts', ['../dist/core/rpc.js']],
   ['test/metrics.unit.test.ts', ['../dist/core/metrics.js']],
-  ['test/thread-isolation-child.ts', ['../dist/core/metrics.js']],
+  ['test/thread-isolation-child.ts', ['../dist/core/metrics.js', '@dokana/engine/host']],
+  ['test/host.test.ts', ['@dokana/engine/host']],
+  ['test/fixtures/host-fatal.ts', ['@dokana/engine/host']],
   [
     'test/manager.test.ts',
     [
       '../dist/core/mail.js',
       '../dist/core/rpc.js',
       '../dist/manager/api.js',
+      '../dist/manager/client.js',
       '../dist/manager/manager.js',
       '../dist/runtime/protocol.js',
       '../dist/storage/client.js',
@@ -41,7 +44,10 @@ const engineTestImports = new Map<string, readonly string[]>([
       '../dist/storage/client.js',
     ],
   ],
-  ['test/runtime-worker.test.ts', ['../dist/runtime/client.js', '../dist/runtime/protocol.js']],
+  [
+    'test/runtime-worker.test.ts',
+    ['../dist/host/main-root.js', '../dist/runtime/client.js', '../dist/runtime/protocol.js'],
+  ],
   [
     'test/legacy/durable.ts',
     ['../../dist/core/engine.js', '../../dist/core/history.js', '../../dist/core/store.js'],
@@ -76,6 +82,16 @@ function engineLayerAllows(filename: string, path: string, typeOnly: boolean): b
   const core = path.startsWith('core/') && path !== 'core/durable.js';
   if (filename === 'src/index.ts')
     return core || path === 'manager/api.js' || path === 'manager/manager.js';
+  if (layer === 'host')
+    return (
+      core ||
+      path.startsWith('host/') ||
+      (filename === 'src/host/host.ts' &&
+        ['manager/client.js', 'storage/client.js'].includes(path)) ||
+      (filename === 'src/host/host.ts' && typeOnly && path === 'manager/api.js') ||
+      (filename === 'src/host/main-root.ts' &&
+        ['runtime/client.js', 'runtime/protocol.js', 'runtime/service.js'].includes(path))
+    );
   if (layer === 'manager')
     return (
       core ||
@@ -109,7 +125,7 @@ function violations(workspace: Workspace, filename: string, text: string): strin
   const source = ts.createSourceFile(from, text, ts.ScriptTarget.Latest, true);
   const errors: string[] = [];
 
-  function check(specifier: string, typeOnly = false, trustedSettings = false): void {
+  function check(specifier: string, typeOnly = false, trustedPi = false): void {
     if (workspace === 'engine' && engineTestImports.get(filename)?.includes(specifier)) return;
     if (
       workspace === 'extension' &&
@@ -156,7 +172,8 @@ function violations(workspace: Workspace, filename: string, text: string): strin
         [piSdk, 'typebox'].includes(specifier)) ||
       (workspace === 'extension' &&
         (specifier === '@dokana/engine' ||
-          (specifier === piSdk && (typeOnly || trustedSettings || filename.startsWith('test/')))))
+          (specifier === '@dokana/engine/host' && filename === 'src/native-ui.ts') ||
+          (specifier === piSdk && (typeOnly || trustedPi || filename.startsWith('test/')))))
     ) {
       return;
     }
@@ -176,13 +193,18 @@ function violations(workspace: Workspace, filename: string, text: string): strin
           (!!elements?.length && elements.every((item) => item.isTypeOnly));
         // Trusted CLI configuration may read the SDK's settings; this does not grant
         // access to SessionManager, ModelRuntime, or any SDK execution surface.
-        const trustedSettings =
+        const trustedPi =
           !!elements?.length &&
-          elements.every(
-            (item) =>
-              item.isTypeOnly || (item.propertyName ?? item.name).text === 'SettingsManager',
-          );
-        check(node.moduleSpecifier.text, typeOnly, trustedSettings);
+          elements.every((item) => {
+            const name = (item.propertyName ?? item.name).text;
+            return (
+              item.isTypeOnly ||
+              name === 'SettingsManager' ||
+              (filename === 'src/native-ui.ts' &&
+                ['HOSTED_INTERACTIVE_API_VERSION', 'InteractiveMode'].includes(name))
+            );
+          });
+        check(node.moduleSpecifier.text, typeOnly, trustedPi);
       }
     } else if (ts.isExportDeclaration(node)) {
       if (node.moduleSpecifier && ts.isStringLiteralLike(node.moduleSpecifier))
@@ -275,7 +297,11 @@ for (const [filename, specifier] of [
   ['src/storage/client.ts', '../sqlite/journal.js'],
   ['src/storage/worker.ts', '../pi/driver.js'],
   ['src/runtime/worker.ts', '../sqlite/journal.js'],
+  ['src/host/host.ts', '../runtime/worker.js'],
+  ['src/host/main-root.ts', '../pi/driver.js'],
   ['test/other.test.ts', '../dist/core/rpc.js'],
+  ['test/other.test.ts', '../dist/manager/client.js'],
+  ['test/other.test.ts', '@dokana/engine/host'],
   ['test/rpc.transport.test.ts', '../dist/core/metrics.js'],
 ] as const) {
   assert.equal(
@@ -310,6 +336,21 @@ for (const source of [
   `await import("${piSdk}");`,
 ])
   assert.equal(violations('extension', 'src/cli.ts', source).length, 1);
+assert.deepEqual(
+  violations(
+    'extension',
+    'src/native-ui.ts',
+    `import { InteractiveMode, HOSTED_INTERACTIVE_API_VERSION } from "${piSdk}"; import { startDokanaHost } from "@dokana/engine/host";`,
+  ),
+  [],
+);
+for (const [file, source] of [
+  ['src/native-ui.ts', `import { InteractiveMode, createAgentSession } from "${piSdk}";`],
+  ['src/native-ui.ts', `import * as pi from "${piSdk}";`],
+  ['src/cli.ts', `import { InteractiveMode } from "${piSdk}";`],
+  ['src/other.ts', 'import "@dokana/engine/host";'],
+] as const)
+  assert.equal(violations('extension', file, source).length, 1, source);
 assert.deepEqual(
   violations(
     'extension',

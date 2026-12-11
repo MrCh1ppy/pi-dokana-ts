@@ -12,13 +12,16 @@
   "scripts": {
     "format": "prettier --write . && ruff format scripts/tui.py",
     "format:check": "prettier --check . && ruff format --check scripts/tui.py",
-    "build": "tsc -b packages/engine packages/extension && node scripts/copy-agent-assets.mts",
+    "hosted-pi:apply": "node scripts/hosted-pi.mts apply",
+    "hosted-pi:check": "node scripts/hosted-pi.mts check",
+    "test:hosted-pi": "PI_HOSTED_TEST_PACKAGE=\"$PWD/node_modules/@earendil-works/pi-coding-agent\" node --test patches/*.test.mjs",
+    "build": "npm run hosted-pi:check && tsc -b packages/engine packages/extension && node scripts/copy-agent-assets.mts",
     "typecheck": "tsc -b && node scripts/copy-agent-assets.mts",
     "lint": "eslint . --max-warnings 0",
     "check:boundaries": "node scripts/boundaries.mts",
     "test": "npm run typecheck && node scripts/test.mts",
-    "test:pty": "npm run typecheck && python3 scripts/tui.py",
-    "check": "npm run format:check && npm run typecheck && npm run lint && npm run check:boundaries && node scripts/test.mts"
+    "test:pty": "npm run build && python3 scripts/tui.py",
+    "check": "npm run hosted-pi:check && npm run format:check && npm run typecheck && npm run lint && npm run check:boundaries && npm run test:hosted-pi && node scripts/test.mts"
   },
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "1.9.0",

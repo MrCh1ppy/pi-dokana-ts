@@ -26,6 +26,7 @@ const integrity =
 const defaultPatch = join(root, 'patches', `pi-coding-agent-${version}-hosted.patch`);
 const installed = join(root, 'node_modules', name);
 const usage = `Usage: node scripts/hosted-pi.mts [--patch FILE] [--upstream OFFICIAL_TGZ] COMMAND
+  DOKANA_PI_UPSTREAM can provide the pinned official tarball instead of downloading it.
   pack [NEW_OUTPUT_DIR]  Write a hosted .tgz and digest JSON (default: new temp dir)
   verify HOSTED_TGZ     Rebuild and compare the archive and its digest JSON (same npm version)
   apply                Patch only this checkout's node_modules installation
@@ -147,7 +148,7 @@ function main(): void {
   }
   if (process.version !== 'v24.22.3') throw new Error('Node 24.22.3 is required');
   let patchPath = defaultPatch;
-  let upstream: string | undefined;
+  let upstream = process.env['DOKANA_PI_UPSTREAM'];
   while (args[0] === '--patch' || args[0] === '--upstream') {
     const option = args.shift();
     const file = args.shift();
@@ -169,7 +170,7 @@ function main(): void {
   const work = mkdtempSync(join(tmpdir(), 'hosted-pi-work-'));
   try {
     const official = join(work, 'official.tgz');
-    if (upstream) copyFileSync(upstream, official);
+    if (upstream) copyFileSync(resolve(upstream), official);
     else
       run(
         'curl',
@@ -181,6 +182,9 @@ function main(): void {
           '--location',
           '--proto',
           '=https',
+          '--retry',
+          '2',
+          '--retry-all-errors',
           '--max-time',
           '120',
           '--output',

@@ -4,6 +4,8 @@ import tseslint from 'typescript-eslint';
 
 export default defineConfig(
   { ignores: ['**/dist/**', '**/.test-dist/**'] },
+  // Standalone upstream-distribution test, executed by test:hosted-pi.
+  { ignores: ['patches/pi-coding-agent-1.9.0-hosted.test.mjs'] },
   js.configs.recommended,
   tseslint.configs.strictTypeChecked,
   tseslint.configs.stylisticTypeChecked,
