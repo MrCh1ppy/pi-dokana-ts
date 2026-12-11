@@ -3,8 +3,8 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
-await test('main/Storage/Runtime isolation with synchronous gates on real Workers', async (t) => {
-  // No production RPC, and no mutation of node:worker_threads in the shared test runner.
+await test('production Host thread isolation with synchronous gates', async (t) => {
+  // Instrument real production endpoints only in an isolated test process.
   const preload = new URL('./fixtures/worker-gate-preload.js', import.meta.url);
   const scenario = new URL('./thread-isolation-child.js', import.meta.url);
   const env = { ...process.env };
