@@ -34,6 +34,7 @@ export interface RoleProfile {
 
 export interface RoleConfiguration {
   readonly root: RoleProfile;
+  readonly profiles: readonly RoleProfile[];
   getProfile(name: string): RoleProfile;
 }
 
@@ -212,7 +213,7 @@ export function loadRoleConfiguration(
     'a profile name',
   );
   const root = profiles.get(rootName) ?? invalid(rootPath, `unknown root profile ${rootName}`);
-  return Object.freeze({ root, getProfile });
+  return Object.freeze({ root, profiles: Object.freeze([...profiles.values()]), getProfile });
 }
 
 /** Resolve the exact configured pair, or inherit the already selected foreground model. */

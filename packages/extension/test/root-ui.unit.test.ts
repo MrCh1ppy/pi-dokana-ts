@@ -36,7 +36,7 @@ const snapshot: DokanaInspection = {
   sessions,
   messages: [mail],
   busy: [],
-  runs: [{ sessionId: child, generation: 7, text: 'initial tail' }],
+  runs: [{ sessionId: child, generation: 7, runId: 'initial-run', text: 'initial tail' }],
 };
 
 type Untagged<T> = T extends DokanaEvent ? Omit<T, 'sequence' | 'engineEpoch'> : never;

@@ -18,17 +18,31 @@ async function main(): Promise<number> {
       help: { type: 'boolean', short: 'h' },
       session: { type: 'string' },
       'branch-leaf': { type: 'string' },
+      'line-shell': { type: 'boolean' },
     },
   });
-  const { commands, runLineShell } = await import('./line-shell.js');
   if (values.help) {
-    console.log(`Usage: pi-dokana [--session FILE [--branch-leaf ID]]\n\n${commands}`);
+    console.log(
+      'Usage: pi-dokana [--session FILE [--branch-leaf ID]] [--line-shell]\n\nNative Pi is the default; use /help inside the UI. --line-shell is a diagnostic mode.',
+    );
     return 0;
   }
   if (values.session === '' || values['branch-leaf'] === '')
     throw new Error('Session path and branch leaf cannot be empty');
   if (values['branch-leaf'] !== undefined && values.session === undefined)
     throw new Error('--branch-leaf requires --session');
+
+  const native = values['line-shell']
+    ? undefined
+    : await import('./native-ui.js').catch((error: unknown) => {
+        if (
+          error instanceof SyntaxError &&
+          error.message.includes('HOSTED_INTERACTIVE_API_VERSION')
+        )
+          throw new Error('pi-dokana requires the hosted Pi patch (API v1)', { cause: error });
+        throw error;
+      });
+  native?.checkHostedPi();
 
   const workspace = await realpath(process.cwd());
   const piAgent = absolute(process.env['PI_CODING_AGENT_DIR'], 'PI_CODING_AGENT_DIR');
@@ -49,6 +63,17 @@ async function main(): Promise<number> {
     ...(rootConfig ? { rootConfig: pathToFileURL(rootConfig) } : {}),
   });
 
+  const options = {
+    workspace,
+    state,
+    agentDir,
+    sessionDir,
+    entry: roles.root,
+    ...(values.session ? { sessionFile: resolve(workspace, values.session) } : {}),
+    ...(values['branch-leaf'] ? { branchLeaf: values['branch-leaf'] } : {}),
+  };
+  if (native) return native.runNativeUI({ ...options, profiles: roles.profiles });
+
   const signals = new AbortController();
   const abort = () => {
     signals.abort();
@@ -57,16 +82,8 @@ async function main(): Promise<number> {
   for (const signal of watched) process.on(signal, abort);
   try {
     const { openDokana } = await import('@dokana/engine');
-    const engine = await openDokana({
-      workspace,
-      state,
-      agentDir,
-      sessionDir,
-      entry: roles.root,
-      profile: (name) => roles.getProfile(name),
-      ...(values.session ? { sessionFile: resolve(workspace, values.session) } : {}),
-      ...(values['branch-leaf'] ? { branchLeaf: values['branch-leaf'] } : {}),
-    });
+    const { runLineShell } = await import('./line-shell.js');
+    const engine = await openDokana({ ...options, profile: (name) => roles.getProfile(name) });
     return await runLineShell(engine, roles.root.name, {
       input: process.stdin,
       write: (text) => process.stdout.write(text),
@@ -91,6 +108,7 @@ if (status !== 0) {
   // A failed disposal may deliberately retain workers/the writer fence. Exiting is
   // required to release the OS lock; drain diagnostics before the explicit exit.
   process.exitCode = status;
+  const timer = setTimeout(() => process.exit(status), 250);
   await Promise.all(
     [process.stdout, process.stderr].map(
       (stream) =>
@@ -101,5 +119,6 @@ if (status !== 0) {
         }),
     ),
   );
+  clearTimeout(timer);
   process.exit(status);
 }
