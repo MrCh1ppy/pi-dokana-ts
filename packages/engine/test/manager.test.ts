@@ -12,13 +12,21 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
+import { MessageChannel } from 'node:worker_threads';
 import { openDokana, sessionId, type Point, type RoleSpec } from '@dokana/engine';
 import { agentMessage } from '../dist/core/mail.js';
-import { RpcError } from '../dist/core/rpc.js';
+import { RpcError, RpcPeer } from '../dist/core/rpc.js';
 import type { Dokana, DokanaEvent, OpenDokanaOptions } from '../dist/manager/api.js';
+import { startManagerWorker } from '../dist/manager/client.js';
 import { startManager, type ManagerPorts } from '../dist/manager/manager.js';
-import type { AgentEvent, AgentInput, AgentPrepare } from '../dist/runtime/protocol.js';
-import { Storage } from '../dist/storage/client.js';
+import {
+  agentWorkerEpoch,
+  ROOT_BOOTSTRAP,
+  type AgentEvent,
+  type AgentInput,
+  type AgentPrepare,
+} from '../dist/runtime/protocol.js';
+import { startStorage, Storage } from '../dist/storage/client.js';
 
 type Handlers = Parameters<ManagerPorts['runtime']>[1];
 const timestamp = '2026-12-10T00:00:00.000Z';
@@ -138,7 +146,7 @@ const childRole: RoleSpec = {
 function fixture(t: TestContext, mutation?: 'unknown-spawn', expectedCloseFailure = false) {
   const workspace = mkdtempSync(join(tmpdir(), 'dokana-manager-'));
   const sessionFile = join(workspace, 'explicit.jsonl');
-  const options: OpenDokanaOptions = {
+  const launch = {
     workspace,
     sessionFile,
     state: join(workspace, 'state'),
@@ -150,6 +158,9 @@ function fixture(t: TestContext, mutation?: 'unknown-spawn', expectedCloseFailur
       model: { provider: 'p', id: 'entry' },
       capabilities: { spawnProfiles: ['child'], sendMessageTo: ['child'], stopChildren: true },
     },
+  } satisfies Omit<OpenDokanaOptions, 'profile'>;
+  const options: OpenDokanaOptions = {
+    ...launch,
     profile(name) {
       assert.equal(name, 'child');
       return childRole;
@@ -201,7 +212,7 @@ function fixture(t: TestContext, mutation?: 'unknown-spawn', expectedCloseFailur
     engines.push(engine);
     return engine;
   }
-  return { open, runtimes, storages, log, options };
+  return { open, runtimes, storages, log, options, launch };
 }
 
 async function eventually<T>(read: () => Promise<T | undefined>): Promise<T> {
@@ -363,6 +374,185 @@ await test('failed runs publish a safe reason and the next run resets it on the 
     events.flatMap((event) => (event.type === 'text' ? [event.text] : [])),
     ['first output', 'second output'],
   );
+});
+
+await test('submit and explicit steer acknowledge admission and never retarget a stale run', async (t) => {
+  const { open, runtimes } = fixture(t);
+  const engine = await open();
+  const root = runtimes[0];
+  assert.ok(root);
+  const events: DokanaEvent[] = [];
+  engine.subscribe((event) => events.push(event));
+  const first = await engine.submit(engine.root, 'first');
+  assert.equal(first.runId, root.input?.runId);
+  assert.equal(
+    events.some((event) => event.type === 'run_end'),
+    false,
+  );
+  await assert.rejects(engine.submit(engine.root, 'not a steer'), { code: 'RUN_ACTIVE' });
+  assert.deepEqual(await engine.steer(engine.root, first.runId, 'steer'), first);
+  root.settle('success');
+  await assert.rejects(engine.steer(engine.root, first.runId, 'ending'), { code: 'STALE_RUN' });
+  const second = await engine.submit(engine.root, 'second');
+  assert.notEqual(first.runId, second.runId);
+  assert.equal(first.generation, second.generation);
+  await assert.rejects(engine.steer(engine.root, first.runId, 'stale'), { code: 'STALE_RUN' });
+  assert.equal(root.steerings.length, 1);
+  assert.equal((await engine.inspect()).runs[0]?.runId, second.runId);
+  assert.deepEqual(
+    events.flatMap((event) => ('runId' in event ? [event.runId] : [])),
+    [first.runId, first.runId, second.runId],
+  );
+});
+
+await test('root position integrity failure is fatal and does not replace the root', async (t) => {
+  const { open, runtimes } = fixture(t);
+  const engine = await open();
+  const root = runtimes[0];
+  assert.ok(root);
+  const { runId } = await engine.submit(engine.root, 'user input');
+  root.handlers.event({
+    type: 'settled',
+    point: { ...root.point(), file: 'different history' },
+    aborted: false,
+    runId,
+  });
+  await eventually(async () => (await engine.inspect()).fault);
+  await assert.rejects(engine.submit(engine.root, 'refused'), /history identity changed/u);
+  assert.equal(runtimes.length, 1);
+  assert.equal((await engine.inspect()).runs[0]?.outcome, 'failed');
+});
+
+await test('root disconnect is fatal and unproven retirement retains the writer', async (t) => {
+  const { open, runtimes, log } = fixture(t, undefined, true);
+  const engine = await open();
+  const root = runtimes[0];
+  assert.ok(root);
+  root.disposal = Promise.reject(new RpcError('Disconnected', 'unknown', 'TRANSPORT'));
+  root.handlers.fault(new Error('Root port closed'));
+  await assert.rejects(engine.prompt(engine.root, 'never retarget'), /Root port closed/u);
+  await assert.rejects(engine.close(), /writer retained/u);
+  assert.equal(runtimes.length, 1);
+  assert.equal(log.includes('storage-close'), false);
+});
+
+await test('Manager Worker uses the Host epoch and returns a ticket without exiting or unlocking', async (t) => {
+  const { launch: options } = fixture(t);
+  const epoch = randomUUID();
+  const faults: Error[] = [];
+  const storage = startStorage(epoch, (error) => faults.push(error));
+  await storage.ready;
+  const { port1, port2: rootPort } = new MessageChannel();
+  const log: string[] = [];
+  port1.once('message', (identity: Parameters<typeof agentWorkerEpoch>[0] & { type: string }) => {
+    assert.equal(identity.type, ROOT_BOOTSTRAP);
+    assert.equal(identity.epoch, epoch);
+    const runtime = new Runtime(
+      {
+        event: (event) => {
+          peer.emit('agent', event);
+        },
+        tool: () => assert.fail('Unexpected test tool call'),
+        fault: (error) => assert.fail(error),
+      },
+      identity.generation,
+      log,
+    );
+    const peer: RpcPeer = new RpcPeer(port1, agentWorkerEpoch(identity), {
+      request(op, value) {
+        switch (op) {
+          case 'prepare':
+            return runtime.prepare(value as AgentPrepare);
+          case 'activate':
+            return runtime.activate();
+          case 'position':
+            return runtime.position();
+          case 'admit':
+            return runtime.admit(value as AgentInput);
+          case 'steer':
+            return runtime.steer(value as AgentInput);
+          case 'abort':
+            return runtime.abort();
+          case 'close':
+            return runtime.close();
+          default:
+            assert.fail(`Unexpected root request ${op}`);
+        }
+      },
+    });
+  });
+  const events: DokanaEvent[] = [];
+  const manager = startManagerWorker(
+    { ...options, epoch, profiles: [childRole] },
+    { businessPort: storage.businessPort, rootPort },
+    { onFault: (error) => faults.push(error), onEvent: (event) => events.push(event) },
+  );
+  let finalized = false;
+  try {
+    const { root, engineEpoch } = await manager.ready;
+    assert.equal(engineEpoch, epoch);
+    const receipt = await manager.submit(root, 'accepted');
+    assert.equal((await manager.inspect()).runs[0]?.runId, receipt.runId);
+    assert.deepEqual(await manager.steer(root, receipt.runId, 'steer'), receipt);
+    const closing = manager.close();
+    assert.equal(manager.close(), closing);
+    const ticket = await closing;
+    assert.equal(log.at(-1), 'runtime-close');
+    assert.ok(events.some((event) => event.type === 'run_end' && event.runId === receipt.runId));
+    await assert.rejects(openDokana({ ...options, profile: () => childRole }), /locked/u);
+    await assert.rejects(manager.inspect(), { code: 'DENIED' }); // Still serving RPC.
+    await storage.finalize(ticket);
+    finalized = true;
+    assert.equal(await manager.terminate(), await manager.exited);
+    assert.deepEqual(faults, []);
+    await (await openDokana({ ...options, entry: childRole, profile: () => childRole })).close();
+  } finally {
+    port1.close();
+    if (!finalized) await storage.finalize(await manager.close());
+    await manager.terminate();
+  }
+});
+
+await test('Manager startup rejection can still return a proven release ticket', async (t) => {
+  const { launch: options } = fixture(t);
+  const epoch = randomUUID();
+  const storage = startStorage(epoch, (error) => assert.fail(error));
+  await storage.ready;
+  const { port1, port2: rootPort } = new MessageChannel();
+  const manager = startManagerWorker(
+    { ...options, workspace: join(options.workspace, 'missing'), epoch, profiles: [] },
+    { businessPort: storage.businessPort, rootPort },
+  );
+  try {
+    await assert.rejects(manager.ready, /ENOENT/u);
+    await storage.finalize(await manager.close());
+  } finally {
+    port1.close();
+    await manager.terminate();
+  }
+});
+
+await test('Manager can be terminated independently of a blocked startup', async (t) => {
+  const { launch: options } = fixture(t);
+  const business = new MessageChannel();
+  const root = new MessageChannel();
+  const faults: Error[] = [];
+  const manager = startManagerWorker(
+    { ...options, epoch: randomUUID(), profiles: [] },
+    { businessPort: business.port2, rootPort: root.port2 },
+    { onFault: (error) => faults.push(error) },
+  );
+  try {
+    const exit = manager.terminate();
+    await assert.rejects(manager.ready, { code: 'MANAGER_TERMINATED' });
+    await assert.rejects(manager.close(), { code: 'CLOSED' });
+    assert.equal(await exit, await manager.exited);
+    assert.deepEqual(faults, []);
+  } finally {
+    business.port1.close();
+    root.port1.close();
+    await manager.terminate();
+  }
 });
 
 await test('confirmed zero-builtins worker exit pauses only its inbox until operator review', async (t) => {
