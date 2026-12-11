@@ -7,6 +7,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { messageId, sessionId, type RoleSpec } from '@dokana/engine';
+import { AgentSessionRuntime } from '@earendil-works/pi-coding-agent';
+import { createMainRootRuntime, type RuntimeBinding } from '../dist/host/main-root.js';
 import { AgentWorkerClient } from '../dist/runtime/client.js';
 import type { AgentEvent, AgentToolCall } from '../dist/runtime/protocol.js';
 import { localModel } from './model.js';
@@ -321,4 +323,130 @@ await test('explicit close failure remains forced after the termination it cause
   await exits;
   assert.equal(terminate.mock.callCount(), 1);
   await assert.rejects(worker.close(), { outcome: 'unknown', code: 'CLOSE_FORCED' });
+});
+
+await test('main root awaits local binding of the same controlled Pi session before activate ACK', async (t) => {
+  const options = await fixture(t);
+  const binding = Promise.withResolvers<RuntimeBinding>();
+  const mounted = Promise.withResolvers<undefined>();
+  const idle = Promise.withResolvers<undefined>();
+  const sdkEvents: string[] = [];
+  const events: AgentEvent[] = [];
+  const lifecycle: string[] = [];
+  const server = await localModel(
+    options.agentDir,
+    (payload) => {
+      assert.match(JSON.stringify(payload.messages), /trusted-worker-prompt/u);
+      assert.doesNotMatch(JSON.stringify(payload.messages), /untrusted-marker/u);
+      assert.deepEqual(payload.tools, undefined);
+      return 'main root answer';
+    },
+    assert.ifError,
+  );
+  const identity = { epoch: randomUUID(), generation: '17' };
+  let unsubscribe: (() => void) | undefined;
+  const root = createMainRootRuntime(
+    identity,
+    {
+      ...inert,
+      event(event) {
+        events.push(event);
+        if (event.type === 'idle') idle.resolve(undefined);
+      },
+    },
+    {
+      bind(value) {
+        unsubscribe = value.runtime.session.subscribe((event) => sdkEvents.push(event.type));
+        binding.resolve(value);
+        return mounted.promise;
+      },
+      gate: () => {
+        lifecycle.push('gate');
+      },
+      cleanup() {
+        lifecycle.push('cleanup');
+        unsubscribe?.();
+      },
+    },
+  );
+  t.after(async () => {
+    server.close();
+    await root.cleanup();
+  });
+  await mkdir(join(options.workspace, '.pi'));
+  await writeFile(join(options.workspace, '.pi', 'SYSTEM.md'), 'untrusted-marker');
+  const prepared = await root.peer.prepare({ ...options, mode: 'new' });
+  await assert.rejects(root.peer.activate({ id: prepared.pi, parent: sessionId('parent') }), {
+    code: 'IDENTITY',
+  });
+  const activation = root.peer.activate({ id: prepared.pi }).then(() => {
+    lifecycle.push('ack');
+  });
+  const { runtime, ...boundIdentity } = await binding.promise;
+  assert.deepEqual(boundIdentity, { ...identity, id: prepared.pi });
+  assert.ok(runtime instanceof AgentSessionRuntime);
+  assert.equal(runtime.session.sessionManager.getSessionFile(), options.file);
+  assert.equal(runtime.services.settingsManager, runtime.session.settingsManager);
+  assert.equal(runtime.services.modelRuntime, runtime.session.modelRuntime);
+  const input = { runId: 'main-run', kind: 'user', text: 'literal input' } as const;
+  await assert.rejects(root.peer.admit(input), /not activated/u);
+  assert.deepEqual(lifecycle, []);
+  mounted.resolve(undefined);
+  await activation;
+  await root.peer.admit(input);
+  await idle.promise;
+  assert.ok(sdkEvents.includes('agent_settled'));
+  assert.equal(events.find((event) => event.type === 'settled')?.body, 'main root answer');
+  assert.equal((await root.peer.position()).leaf, runtime.session.sessionManager.getLeafId());
+  await root.peer.close();
+  await root.cleanup();
+  assert.deepEqual(lifecycle, ['ack', 'gate', 'cleanup']);
+});
+
+await test('main root faults close the channel and revoke an unfinished bind without simulating Worker exit', async (t) => {
+  const options = await fixture(t);
+  const server = await localModel(options.agentDir, () => 'not used', assert.ifError);
+  t.after(() => {
+    server.close();
+  });
+  const binding = Promise.withResolvers<AbortSignal>();
+  const mount = Promise.withResolvers<undefined>();
+  const fault = Promise.withResolvers<Error>();
+  const lifecycle: string[] = [];
+  const root = createMainRootRuntime(
+    { epoch: randomUUID(), generation: '23' },
+    { ...inert, fault: fault.resolve },
+    {
+      bind(_binding, signal) {
+        binding.resolve(signal);
+        return mount.promise;
+      },
+      gate: () => {
+        lifecycle.push('gate');
+      },
+      cleanup: () => {
+        lifecycle.push('cleanup');
+      },
+    },
+  );
+  t.after(async () => {
+    mount.resolve(undefined);
+    await root.cleanup();
+  });
+  const prepared = await root.peer.prepare({ ...options, mode: 'new' });
+  const activation = assert.rejects(root.peer.activate({ id: prepared.pi }), {
+    outcome: 'unknown',
+    code: 'TRANSPORT',
+  });
+  const signal = await binding.promise;
+  await rename(options.file, `${options.file}.orig`);
+  await writeFile(options.file, 'replacement file');
+  await assert.rejects(root.peer.position(), { outcome: 'unknown', code: 'TRANSPORT' });
+  await activation;
+  assert.match((await fault.promise).message, /port closed/u);
+  assert.equal(signal.aborted, true);
+  await root.peer.close();
+  await root.cleanup();
+  assert.deepEqual(lifecycle, ['gate', 'cleanup']);
+  await assert.rejects(root.peer.position(), { code: 'CLOSED' });
 });
