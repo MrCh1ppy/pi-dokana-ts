@@ -2,21 +2,29 @@
 
 ## Repeatable integration
 
-Use the repository's pinned Node and Python 3.9+. From a built checkout, run
-`python3 scripts/tui.py`; `npm run test:pty` also runs typecheck/build first.
+Use the repository's pinned Node and Python 3.9+. Run `npm ci --ignore-scripts`,
+`npm run hosted-pi:apply`, then `npm run check` / `npm run build`. The patch is
+explicit, not an npm lifecycle hook. From the built checkout, run
+`python3 scripts/tui.py --install-only` to check the distribution independently
+of the native CLI. `npm run test:pty` builds and runs the native PTY scenarios.
 Set `DOKANA_TEST_DIRECT_ALFRED=1` to run the direct Alfred variant in a separate
 invocation. Run serially after other build/test activity in the same checkout.
 
-The harness packs the production engine and extension, installs the tarballs
-in a fresh temporary app, and invokes its `node_modules/.bin/pi-dokana` with a
-real PTY and explicit `--session` path. No probe, source import or workspace
-symlink is needed by the installed CLI. The app, npm cache, HOME, trusted
+The harness packs the production engine, extension and hosted Pi, then installs
+the three tarballs with `--ignore-scripts` in a fresh temporary app. Before running
+the installed `node_modules/.bin/pi-dokana` in a real PTY, it checks that both
+Dokana packages resolve the same installed Pi with hosted API v1. A separate
+install with official stock Pi must reject startup without terminal takeover.
+No source import or workspace symlink is needed by the installed CLI. The apps,
+npm cache, HOME, trusted
 role/model config, working directory, state and JSONL are temporary. Model
 traffic goes to an ephemeral `127.0.0.1` SSE server, uses fake credentials and
 performs no remote requests. npm install may fetch dependencies from the
 registry. To run npm offline, point `DOKANA_NPM_CACHE` at a prepared npm cache
 with all production dependencies; the harness copies its `_cacache` to the
-temporary directory rather than modifying the seed.
+temporary directory rather than modifying the seed. Also set
+`DOKANA_PI_UPSTREAM` to the original official tarball to avoid its download;
+the pack tool still checks the pinned integrity.
 
 ## Baseline vs standalone measurement (plan; not a performance claim)
 
@@ -34,9 +42,7 @@ temporary directory rather than modifying the seed.
   then same-file reopen → input-ready → resumed final answer. Record model
   request counts by role, number of `read` calls, and number of committed
   deliveries. Counts distinguish less orchestration or accidental repeats
-  from a faster implementation. Record PTY command-keystroke response and
-  newer `select`/`inspect` separately because the baseline does not have
-  equivalent operations. Report cold and warm starts separately.
+  from a faster implementation. Report cold and warm starts separately.
 - Sample memory externally, starting at CLI launch and ending at exit. On
   Linux use a dedicated cgroup per trial (peak/current bytes and CPU usage)
   if available; otherwise sample CLI process-tree PSS from

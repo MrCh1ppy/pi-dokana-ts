@@ -1,5 +1,6 @@
 """Drive the installed pi-dokana CLI with real PTY input and a loopback model."""
 
+import argparse
 from collections import Counter
 from contextlib import closing
 import errno
@@ -33,6 +34,10 @@ RESUME = "resume verification"
 JESTER_TOOLS = ["send_message", "spawn_agent", "stop_agent"]
 ALFRED_TOOLS = ["bash", "find", "ls", *JESTER_TOOLS]
 ANSI = re.compile(rb"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+BRACKETED_PASTE_ON = b"\x1b[?2004h"
+BRACKETED_PASTE_OFF = b"\x1b[?2004l"
+PI = "@earendil-works/pi-coding-agent"
+UPSTREAM = f"https://registry.npmjs.org/{PI}/-/pi-coding-agent-1.9.0.tgz"
 
 
 class Model(http.server.BaseHTTPRequestHandler):
@@ -164,6 +169,7 @@ class Terminal:
         finally:
             os.close(slave)
         self.output = b""
+        self.raw_output = b""
         self.waited = False
 
     def readable(self, fds, timeout):
@@ -180,6 +186,7 @@ class Terminal:
                 raise
             return False
         self.output += output
+        self.raw_output += output
         return bool(output)
 
     def expect(self, token):
@@ -196,9 +203,12 @@ class Terminal:
     def enter(self, text):
         os.write(self.fd, text.encode() + b"\r")
 
+    def paste(self, text):
+        os.write(self.fd, b"\x1b[200~" + text.encode() + b"\x1b[201~\r")
+
     def wait(self):
         end = time.monotonic() + 10
-        while self.process.poll() is None:
+        while True:
             timeout = end - time.monotonic()
             if timeout <= 0:
                 raise AssertionError(("PTY did not exit", self.output[-5000:]))
@@ -250,14 +260,34 @@ class ModelServer(http.server.ThreadingHTTPServer):
         os.close(self.signal)
 
 
-def install(app, env):
+def install(app, env, check_only):
     # Build artifacts must already exist. Only npm's temporary install/cache are writable.
     cache = app.parent / "npm-cache"
     seed = os.environ.get("DOKANA_NPM_CACHE")
     if seed:
         shutil.copytree(Path(seed) / "_cacache", cache / "_cacache")
     env["NPM_CONFIG_CACHE"] = str(cache)
-    print("Pack and install the production workspaces in isolation", flush=True)
+    print("Pack and install the patched Pi and production workspaces in isolation", flush=True)
+    upstream = str(app.parent / "official-pi.tgz")
+    local_upstream = os.environ.get("DOKANA_PI_UPSTREAM")
+    if local_upstream:
+        shutil.copyfile(local_upstream, upstream)
+    else:
+        subprocess.run(
+            [
+                "curl",
+                "-qfsSL",
+                "--retry",
+                "2",
+                "--retry-all-errors",
+                "--proto",
+                "=https",
+                "-o",
+                upstream,
+                UPSTREAM,
+            ],
+            check=True,
+        )
     for workspace in ("engine", "extension"):
         subprocess.run(
             [
@@ -275,8 +305,21 @@ def install(app, env):
             check=True,
         )
     (app / "package.json").write_text('{"private":true,"type":"module"}')
-    tarballs = sorted(app.glob("*.tgz"))
-    assert len(tarballs) == 2, tarballs
+    workspaces = sorted(map(str, app.glob("*.tgz")))
+    assert len(workspaces) == 2, workspaces
+    hosted = subprocess.check_output(
+        [
+            "node",
+            str(ROOT / "scripts/hosted-pi.mts"),
+            "--upstream",
+            upstream,
+            "pack",
+            str(app.parent / "hosted"),
+        ],
+        cwd=app,
+        env=env,
+        text=True,
+    ).strip()
     npm = [
         "npm",
         "install",
@@ -287,13 +330,42 @@ def install(app, env):
     ]
     if seed:
         npm.append("--offline")
-    subprocess.run(npm + list(map(str, tarballs)), env=env, cwd=app, check=True)
+    subprocess.run(npm + [*workspaces, hosted], env=env, cwd=app, check=True)
+    # Resolve Pi relative to both installed entry points, not from the app or checkout.
+    probe = """
+        import assert from 'node:assert/strict';
+        import { realpathSync } from 'node:fs';
+        import { fileURLToPath } from 'node:url';
+        const name = '@earendil-works/pi-coding-agent';
+        const pi = new URL(`./node_modules/${name}/dist/index.js`, import.meta.url).href;
+        for (const peer of ['@dokana/engine/host', '@dokana/extension']) {
+          const entry = import.meta.resolve(peer);
+          assert.equal(realpathSync(fileURLToPath(entry)), fileURLToPath(entry));
+          assert.equal(import.meta.resolve(name, entry), pi, peer);
+        }
+        assert.equal(realpathSync(fileURLToPath(pi)), fileURLToPath(pi));
+        const sdk = await import(pi);
+        assert.equal(sdk.HOSTED_INTERACTIVE_API_VERSION, 1);
+        assert.equal(typeof sdk.InteractiveMode.prototype.setHostedReady, 'function');
+    """
+    subprocess.run(
+        ["node", "--experimental-import-meta-resolve", "--input-type=module", "--eval", probe],
+        env=env,
+        cwd=app,
+        check=True,
+    )
+    print("Both installed packages resolve the same local Pi with hosted API v1.", flush=True)
     extension = app / "node_modules/@dokana/extension"
     engine = app / "node_modules/@dokana/engine"
     executable = app / "node_modules/.bin/pi-dokana"
     assert not extension.is_symlink() and not engine.is_symlink()
     assert executable.resolve(strict=True).is_relative_to(extension)
-    return executable, extension / "dist/agents"
+    stock = app.parent / "stock"
+    if not check_only:
+        stock.mkdir()
+        shutil.copyfile(app / "package.json", stock / "package.json")
+        subprocess.run(npm + [*workspaces, upstream], env=env, cwd=stock, check=True)
+    return executable, extension / "dist/agents", stock / "node_modules/.bin/pi-dokana"
 
 
 def read_jsonl(file):
@@ -358,62 +430,82 @@ def assert_persistence(session, state, cwd):
     print(f"Same root JSONL: one displayed {CHILD} result, committed alongside its child history.")
 
 
-def inspect_idle(term):
+def await_persistence(session, predicate):
     end = time.monotonic() + 25
     while time.monotonic() < end:
-        term.enter("/inspect")
-        view = term.expect("[inspect-end]")
-        summary = re.search(r"\[inspect\] sessions=(\d+) messages=(\d+) busy=(\d+)", view)
-        assert summary, view
-        if summary[3] == "0":
-            return int(summary[1]), view
-        time.sleep(0.025)
-    raise AssertionError("Session did not settle")
+        if session.exists():
+            try:
+                entries = read_jsonl(session)
+            except json.JSONDecodeError:  # A write may be in progress.
+                pass
+            else:
+                if predicate(entries):
+                    return entries
+        time.sleep(0.05)
+    raise AssertionError(f"Expected history was not persisted to {session}")
+
+
+def assert_stock_fails(stock, cwd, env, server, session):
+    audit = session.parent / "audit-raw-mode.mjs"
+    audit.write_text(
+        """
+        import { ReadStream } from 'node:tty';
+        const setRawMode = ReadStream.prototype.setRawMode;
+        ReadStream.prototype.setRawMode = function (raw) {
+          if (raw) process.stderr.write('[unexpected raw mode]\\n');
+          return setRawMode.call(this, raw);
+        };
+        """
+    )
+    negative_env = {**env, "NODE_OPTIONS": f"--import={audit.as_uri()}"}
+    with Terminal([str(stock), "--session", str(session)], cwd, negative_env, server, 1) as term:
+        term.wait()
+        output = term.raw_output
+        assert re.search(
+            rb"(?:hosted[^\r\n]*(?:pi|api)|(?:patch(?:ed)?|pi)[^\r\n]*hosted)", output, re.I
+        ), output
+        assert b"\x1b" not in output and b"[unexpected raw mode]" not in output, output
+    assert not session.exists() and not server.counts, (session.exists(), server.counts)
 
 
 def exercise(cmd, cwd, env, server, session):
-    print(f"Start installed PTY ({ENTRY})", flush=True)
+    print(f"Start installed native PTY ({ENTRY})", flush=True)
     with Terminal(cmd, cwd, env, server) as term:
         term.expect(f"Dokana ready: {ENTRY}")
+        assert BRACKETED_PASTE_ON in term.raw_output, "CLI did not start the native terminal"
         initial_bytes = session.read_bytes()
         with Terminal(cmd, cwd, env, server, exit_status=1) as contender:
             contender.expect("database is locked")
             contender.wait()
         assert session.read_bytes() == initial_bytes, "The contender altered root history"
-        term.enter(FORBIDDEN)
+        term.paste(FORBIDDEN)
         term.expect("PROFILE-DENIED")
-        actors, _ = inspect_idle(term)
-        assert actors == 1, "The denied profile created an agent"
-        term.enter(DELEGATE)
+        term.paste(DELEGATE)
         term.expect("HANDOFF-COMPLETE")
-        actors, view = inspect_idle(term)
-        assert actors == (2 if DIRECT else 3), view
-        initial = read_jsonl(session)
+        initial = await_persistence(
+            session,
+            lambda entries: any(
+                e.get("customType") == "dokana" and (e.get("details") or {}).get("text") == REPORT
+                for e in entries
+            ),
+        )
         original = initial[0]["id"]
         report = root_result(initial)
-        assert any(
-            line.startswith(f"[mail] {report['id']} state=done kind=result ")
-            and f"from={report['from']} to={original}" in line
-            and f"text={json.dumps(REPORT)}" in line
-            for line in view.splitlines()
-        ), view
-        term.enter(f"/select {report['from']}")
-        term.expect(f"[selected] {report['from']}")
-        term.expect(REPORT)
-        term.enter("/select root")
-        term.expect(f"[selected] {original}")
+    assert BRACKETED_PASTE_OFF in term.raw_output, "CLI did not restore the terminal"
 
     print("Resume the same installed CLI session", flush=True)
     with Terminal(cmd, cwd, env, server) as term:
-        term.expect(f"Dokana ready: {ENTRY} root={original}")
-        term.enter(RESUME)
+        term.expect(f"Dokana ready: {ENTRY}")
+        assert BRACKETED_PASTE_ON in term.raw_output, "CLI did not start the native terminal"
+        term.paste(RESUME)
         term.expect("RESUME-VERIFIED")
-        inspect_idle(term)
+        await_persistence(session, lambda entries: RESUME in user_inputs(entries))
+    assert BRACKETED_PASTE_OFF in term.raw_output, "CLI did not restore the terminal"
     assert read_jsonl(session)[0]["id"] == original
     assert root_result(read_jsonl(session))["id"] == report["id"]
 
 
-def main(base):
+def main(base, check_only):
     app, cwd, agent, home, state = (
         base / name for name in ("app", "workspace", "agent", "home", "state")
     )
@@ -430,11 +522,13 @@ def main(base):
         "PI_CODING_AGENT_DIR": str(agent),
         "PI_DOKANA_STATE_DIR": str(state),
     }
-    executable, bundled = install(app, env)
+    executable, bundled, stock = install(app, env, check_only)
+    if check_only:
+        return
     help_text = subprocess.run(
         [str(executable), "--help"], cwd=cwd, env=env, check=True, capture_output=True, text=True
     ).stdout
-    assert "Usage: pi-dokana [--session FILE" in help_text and "/inspect" in help_text, help_text
+    assert "Usage: pi-dokana [--session FILE" in help_text, help_text
     # Keep the installed prompts, root selection and permissions; use only the loopback model.
     assets = base / "fixture-assets"
     shutil.copytree(bundled, assets)
@@ -474,13 +568,19 @@ def main(base):
                 }
             )
         )
+        assert_stock_fails(stock, cwd, env, server, session)
         exercise(cmd, cwd, env, server, session)
         for key in ("denied", "read-evidence", "parent-result", "resume"):
             assert server.counts[key] == 1, server.counts
     assert_persistence(session, state, cwd)
+    assert (cwd / "evidence.txt").read_text() == "loopback fixture"
     print("Installed PTY passed using only the loopback model.")
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--install-only", action="store_true", help="verify tarballs and shared Pi; do not run PTY"
+    )
     with tempfile.TemporaryDirectory(prefix="dokana-pty-") as temp:
-        main(Path(temp).resolve())
+        main(Path(temp).resolve(), parser.parse_args().install_only)
