@@ -1,10 +1,22 @@
 import { syncBuiltinESMExports } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import threads from 'node:worker_threads';
-import type { WorkerOptions } from 'node:worker_threads';
+import type { MessagePort, WorkerOptions } from 'node:worker_threads';
 
 const key = 'dokana:test:lost-spawn-ack';
 const childKey = 'dokana:test:child-network-exit';
+const hostKey = 'dokana:test:host-recovery';
+type HostFault = 'exit-zero' | 'exit-nonzero' | 'prepare-ack' | 'finalize-ack';
+interface HostInjection {
+  mode: HostFault;
+  counts: Int32Array<SharedArrayBuffer>;
+}
+
+export function armHostFault(mode: HostFault) {
+  const counts = new Int32Array(new SharedArrayBuffer(3 * Int32Array.BYTES_PER_ELEMENT));
+  threads.setEnvironmentData(hostKey, { mode, counts } satisfies HostInjection);
+  return counts;
+}
 export const childExitCode = 74;
 export const staleRunText = 'synthetic wrong run text';
 export const staleGenerationText = 'synthetic old generation text';
@@ -111,6 +123,10 @@ if (threads.isMainThread) {
     constructor(filename: string | URL, options?: WorkerOptions) {
       const path = filename instanceof URL ? fileURLToPath(filename) : filename;
       const armed = threads.getEnvironmentData(key) as Injection | undefined;
+      const host = threads.getEnvironmentData(hostKey) as HostInjection | undefined;
+      const injectHost =
+        host &&
+        path.endsWith(host.mode.startsWith('exit-') ? '/manager/entry.js' : '/storage/worker.js');
       const injectChild = childProbe && path.endsWith('/runtime/entry.js');
       const inject =
         armed &&
@@ -118,7 +134,7 @@ if (threads.isMainThread) {
         Atomics.add(armed.count, probe.storageStarted, 1) === 0;
       super(
         filename,
-        inject || injectChild
+        inject || injectChild || injectHost
           ? {
               ...options,
               // node:test's process.execArgv can contain flags that explicit Worker argv rejects.
@@ -126,6 +142,7 @@ if (threads.isMainThread) {
             }
           : options,
       );
+      if (injectHost) threads.setEnvironmentData(hostKey, undefined);
       if (path.endsWith('/runtime/entry.js')) {
         if (armed)
           this.once('exit', () => {
@@ -137,6 +154,46 @@ if (threads.isMainThread) {
     }
   };
   syncBuiltinESMExports();
+} else if (threads.getEnvironmentData(hostKey)) {
+  const { mode, counts } = threads.getEnvironmentData(hostKey) as HostInjection;
+  if (mode === 'exit-zero' || mode === 'exit-nonzero') {
+    // Wait off the event loop until the production Host has reported ready.
+    const armed = Atomics.waitAsync(counts, 0, 0);
+    const exit = () => process.exit(mode === 'exit-zero' ? 0 : 71);
+    if (armed.async) void armed.value.then(exit);
+    else exit();
+  } else {
+    const { businessPort } = threads.workerData as { businessPort?: MessagePort };
+    const supervisor = threads.parentPort;
+    if (!supervisor || !businessPort) throw new Error('Missing production Storage channels');
+    const target = mode === 'prepare-ack' ? businessPort : supervisor;
+    const ids = new Set<number>();
+    supervisor.on('message', (frame: RuntimeFrame) => {
+      if (frame.type === 'request' && frame.op === 'finalize') Atomics.add(counts, 2, 1);
+    });
+    target.on('message', (frame: RuntimeFrame) => {
+      if (
+        frame.type === 'request' &&
+        frame.op === (mode === 'prepare-ack' ? 'prepareRelease' : 'finalize') &&
+        frame.id !== undefined
+      ) {
+        ids.add(frame.id);
+        Atomics.add(counts, 0, 1);
+      }
+    });
+    const post = target.postMessage.bind(target);
+    target.postMessage = (frame: RuntimeFrame & { version?: number }, transferList) => {
+      if (frame.type === 'result' && frame.id !== undefined && ids.delete(frame.id)) {
+        // The real operation completed. Drop only its successful reply and report ambiguity.
+        Atomics.add(counts, 1, 1);
+        post({
+          ...frame,
+          type: 'failure',
+          error: { outcome: 'unknown', code: 'TEST_LOST_ACK', message: `Lost ${mode}` },
+        });
+      } else post(frame, transferList);
+    };
+  }
 } else if (threads.getEnvironmentData(childKey) === true) {
   const port = threads.parentPort;
   if (!port) throw new Error('Missing Agent failure fixture port');
