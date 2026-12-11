@@ -24,6 +24,7 @@ export function serveRuntime(
   hooks: {
     bindRoot?(binding: RuntimeBinding, signal: AbortSignal): void | Promise<void>;
     unbind?(): void | Promise<void>;
+    close?(dispose: () => Promise<void>): Promise<void>;
     fault(cause: unknown): void;
   },
 ) {
@@ -35,6 +36,7 @@ export function serveRuntime(
   let closing: Promise<void> | undefined;
   let active = false;
   let faulted = false;
+  let gated = false;
 
   function reject(message: string, code = 'STATE'): never {
     throw new RpcError(message, 'not-applied', code);
@@ -49,7 +51,8 @@ export function serveRuntime(
   }
 
   function gate() {
-    if (abortOpening.signal.aborted) return;
+    if (gated) return;
+    gated = true;
     abortOpening.abort(new RpcError('Runtime is gated', 'not-applied', 'CLOSED'));
     session?.gate();
   }
@@ -125,7 +128,7 @@ export function serveRuntime(
   }
 
   function request(op: string, arg: unknown): unknown {
-    if (op === 'close') return close();
+    if (op === 'close') return hooks.close ? hooks.close(close) : close();
     if (closing || abortOpening.signal.aborted) reject('Agent Worker closing', 'CLOSED');
     switch (op) {
       case 'prepare':

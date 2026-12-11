@@ -3,7 +3,7 @@ import { Worker, type MessagePort } from 'node:worker_threads';
 import { startTiming, type TimingSink } from '../core/metrics.js';
 import { RpcError, RpcPeer } from '../core/rpc.js';
 import type { Point } from '../core/wire.js';
-import { agentWorkerEpoch } from './protocol.js';
+import { agentWorkerEpoch, ROOT_BOOTSTRAP } from './protocol.js';
 import type {
   AgentActivation,
   AgentEvent,
@@ -30,6 +30,37 @@ export interface RuntimePeer {
   steer(input: AgentInput): Promise<void>;
   abort(): Promise<void>;
   close(): Promise<void>;
+}
+
+/** Owns the Manager end of a dedicated, transferred root port. */
+export function connectRootPeer(
+  port: MessagePort,
+  identity: AgentWorkerIdentity,
+  handlers: RuntimeHandlers,
+  options: { timing?: TimingSink; localCleanup?: () => Promise<void> } = {},
+): RuntimePeer {
+  const { epoch, generation } = identity;
+  // MessagePort FIFO guarantees this frame precedes all RpcPeer traffic.
+  agentWorkerEpoch({ epoch, generation });
+  port.postMessage({ type: ROOT_BOOTSTRAP, epoch, generation });
+  return new PortRuntimePeer(
+    port,
+    { epoch, generation },
+    handlers,
+    async (requestClose) => {
+      try {
+        if (options.localCleanup) {
+          await requestClose().catch(() => undefined);
+        } else {
+          await requestClose();
+        }
+      } finally {
+        port.close();
+        await options.localCleanup?.();
+      }
+    },
+    options.timing,
+  );
 }
 
 export class PortRuntimePeer implements RuntimePeer {

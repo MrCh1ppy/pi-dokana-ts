@@ -26,7 +26,10 @@ export interface AgentWorkerIdentity {
   generation: string;
 }
 
+export const ROOT_BOOTSTRAP = 'dokana.root.bootstrap.v1';
+
 export function agentWorkerEpoch({ epoch, generation }: AgentWorkerIdentity): string {
-  if (!epoch || !generation) throw new Error('Invalid Agent Worker identity');
+  if (typeof epoch !== 'string' || !epoch || typeof generation !== 'string' || !generation)
+    throw new Error('Invalid Agent Runtime identity');
   return JSON.stringify([epoch, generation]);
 }

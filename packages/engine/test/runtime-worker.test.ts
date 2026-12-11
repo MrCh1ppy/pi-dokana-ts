@@ -1,15 +1,19 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import type { Worker } from 'node:worker_threads';
+import { MessageChannel, Worker } from 'node:worker_threads';
 import { mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { messageId, sessionId, type RoleSpec } from '@dokana/engine';
 import { AgentSessionRuntime } from '@earendil-works/pi-coding-agent';
-import { createMainRootRuntime, type RuntimeBinding } from '../dist/host/main-root.js';
-import { AgentWorkerClient } from '../dist/runtime/client.js';
+import {
+  attachMainRoot,
+  createMainRootRuntime,
+  type RuntimeBinding,
+} from '../dist/host/main-root.js';
+import { AgentWorkerClient, connectRootPeer } from '../dist/runtime/client.js';
 import type { AgentEvent, AgentToolCall } from '../dist/runtime/protocol.js';
 import { localModel } from './model.js';
 
@@ -449,4 +453,119 @@ await test('main root faults close the channel and revoke an unfinished bind wit
   await root.cleanup();
   assert.deepEqual(lifecycle, ['gate', 'cleanup']);
   await assert.rejects(root.peer.position(), { code: 'CLOSED' });
+});
+
+await test('transferred root port binds on Host and acknowledges close only after local disposal', async (t) => {
+  const options = await fixture(t);
+  const server = await localModel(options.agentDir, () => 'not used', assert.ifError);
+  const { port1, port2 } = new MessageChannel();
+  const identity = { epoch: randomUUID(), generation: '42' };
+  const binding = Promise.withResolvers<RuntimeBinding>();
+  const mount = Promise.withResolvers<undefined>();
+  const cleaning = Promise.withResolvers<undefined>();
+  const cleaned = Promise.withResolvers<undefined>();
+  const lifecycle: string[] = [];
+  const hostFaults: Error[] = [];
+  const host = attachMainRoot(
+    port1,
+    identity.epoch,
+    {
+      bind(value) {
+        binding.resolve(value);
+        return mount.promise;
+      },
+      gate() {
+        lifecycle.push('gate');
+      },
+      async cleanup() {
+        lifecycle.push('cleanup');
+        cleaning.resolve(undefined);
+        await cleaned.promise;
+      },
+    },
+    (error) => {
+      hostFaults.push(error);
+    },
+  );
+  const manager = new Worker(
+    `
+    const { parentPort, workerData } = require('node:worker_threads');
+    const { port, identity, moduleURL, options } = workerData;
+    (async () => {
+      const { connectRootPeer } = await import(moduleURL);
+      const unexpected = (error) => { throw new Error(String(error)); };
+      const peer = connectRootPeer(port, identity, { event: unexpected, tool: unexpected, fault: unexpected });
+      const prepared = await peer.prepare({ ...options, mode: 'new' });
+      await peer.activate({ id: prepared.pi });
+      parentPort.postMessage('activated');
+      await peer.close();
+      parentPort.postMessage('disposed');
+    })().catch((error) => { setImmediate(() => { throw error; }); });
+  `,
+    {
+      eval: true,
+      workerData: {
+        port: port2,
+        identity,
+        options,
+        moduleURL: new URL('../dist/runtime/client.js', import.meta.url).href,
+      },
+      transferList: [port2],
+    },
+  );
+  t.after(async () => {
+    mount.resolve(undefined);
+    cleaned.resolve(undefined);
+    server.close();
+    await host.cleanup();
+    await manager.terminate();
+  });
+  const messages: unknown[] = [];
+  manager.on('message', (message: unknown) => {
+    messages.push(message);
+  });
+  const activated = once(manager, 'message');
+  const exited = once(manager, 'exit');
+  const { runtime, ...actualIdentity } = await binding.promise;
+  assert.ok(runtime instanceof AgentSessionRuntime);
+  assert.deepEqual(actualIdentity, {
+    ...identity,
+    id: runtime.session.sessionManager.getSessionId(),
+  });
+  assert.deepEqual(messages, []);
+  mount.resolve(undefined);
+  await cleaning.promise;
+  let disposed = false;
+  void host.disposed.then(() => {
+    disposed = true;
+  });
+  assert.deepEqual(await activated, ['activated']);
+  assert.deepEqual(messages, ['activated']);
+  assert.equal(disposed, false);
+  cleaned.resolve(undefined);
+  await host.disposed;
+  assert.deepEqual(await exited, [0]);
+  assert.deepEqual(messages, ['activated', 'disposed']);
+  assert.deepEqual(lifecycle, ['gate', 'cleanup']);
+  assert.deepEqual(hostFaults, []);
+});
+
+await test('root bootstrap rejects the wrong epoch without opening a session', async () => {
+  const { port1, port2 } = new MessageChannel();
+  const fault = Promise.withResolvers<Error>();
+  const host = attachMainRoot(
+    port1,
+    'expected',
+    {
+      bind: () => assert.fail('wrong epoch reached bind'),
+      gate: () => undefined,
+      cleanup: () => assert.fail('nothing was mounted'),
+    },
+    fault.resolve,
+  );
+  const peer = connectRootPeer(port2, { epoch: 'wrong', generation: '42' }, inert);
+  await assert.rejects(peer.position(), { outcome: 'unknown', code: 'TRANSPORT' });
+  assert.match((await fault.promise).message, /bootstrap epoch/u);
+  await host.disposed;
+  await assert.rejects(peer.close(), { code: 'TRANSPORT' });
 });
