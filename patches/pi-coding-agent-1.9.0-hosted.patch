@@ -46,7 +46,7 @@ index 354936a..cf5cfc3 100644
 \ No newline at end of file
 +//# sourceMappingURL=footer-data-provider.js.map
 diff --git a/dist/index.d.ts b/dist/index.d.ts
-index 69cd52b..1694bfb 100644
+index 69cd52b..20f449e 100644
 --- a/dist/index.d.ts
 +++ b/dist/index.d.ts
 @@ -33,7 +33,7 @@ export type { LoadedMcpConfig, McpExposure, McpServerConfig, McpServerEntry } fr
@@ -54,7 +54,7 @@ index 69cd52b..1694bfb 100644
  export { createToolSearchExtension } from "./extensions/tool-search/index.ts";
  export { type MainOptions, main } from "./main.ts";
 -export { InteractiveMode, type InteractiveModeOptions, type JsonAgentSessionEvent, type ModelInfo, type PrintModeOptions, RpcClient, type RpcClientOptions, type RpcCommand, type RpcEventListener, type RpcExtensionUIRequest, type RpcExtensionUIResponse, type RpcResponse, type RpcSessionState, runPrintMode, runRpcMode, } from "./modes/index.ts";
-+export { type HostedInteractiveAction, type HostedInteractiveHostV1, InteractiveMode, type InteractiveModeOptions, type JsonAgentSessionEvent, type ModelInfo, type PrintModeOptions, RpcClient, type RpcClientOptions, type RpcCommand, type RpcEventListener, type RpcExtensionUIRequest, type RpcExtensionUIResponse, type RpcResponse, type RpcSessionState, runPrintMode, runRpcMode, } from "./modes/index.ts";
++export { HOSTED_INTERACTIVE_API_VERSION, type HostedInteractiveAction, type HostedInteractiveHostV1, InteractiveMode, type InteractiveModeOptions, type JsonAgentSessionEvent, type ModelInfo, type PrintModeOptions, RpcClient, type RpcClientOptions, type RpcCommand, type RpcEventListener, type RpcExtensionUIRequest, type RpcExtensionUIResponse, type RpcResponse, type RpcSessionState, runPrintMode, runRpcMode, } from "./modes/index.ts";
  export { ArminComponent, AssistantMessageComponent, BashExecutionComponent, BorderedLoader, BranchSummaryMessageComponent, CompactionSummaryMessageComponent, CustomEditor, type CustomEditorOptions, CustomMessageComponent, DynamicBorder, ExtensionEditorComponent, ExtensionInputComponent, ExtensionSelectorComponent, FooterComponent, keyHint, keyText, LoginDialogComponent, ModelSelectorComponent, OAuthSelectorComponent, type RenderDiffOptions, rawKeyHint, renderDiff, SessionSelectorComponent, type SettingsCallbacks, type SettingsConfig, SettingsSelectorComponent, ShowImagesSelectorComponent, SkillInvocationMessageComponent, ThemeSelectorComponent, ThinkingSelectorComponent, ToolExecutionComponent, type ToolExecutionOptions, TreeSelectorComponent, truncateToVisualLines, UserMessageComponent, UserMessageSelectorComponent, type VisualTruncateResult, } from "./modes/interactive/components/index.ts";
  export { getLanguageFromPath, getMarkdownTheme, getSelectListTheme, getSettingsListTheme, highlightCode, initTheme, Theme, type ThemeAppearance, type ThemeBg, type ThemeColor, type ThemeStyle, type ThemeToken, } from "./modes/interactive/theme/theme.ts";
  export { copyToClipboard } from "./utils/clipboard.ts";
@@ -65,8 +65,28 @@ index 69cd52b..1694bfb 100644
 -//# sourceMappingURL=index.d.ts.map
 \ No newline at end of file
 +//# sourceMappingURL=index.d.ts.map
+diff --git a/dist/index.js b/dist/index.js
+index 592c645..2e60d16 100644
+--- a/dist/index.js
++++ b/dist/index.js
+@@ -38,7 +38,7 @@ export { createToolSearchExtension } from "./extensions/tool-search/index.js";
+ // Main entry point
+ export { main } from "./main.js";
+ // Run modes for programmatic SDK usage
+-export { InteractiveMode, RpcClient, runPrintMode, runRpcMode, } from "./modes/index.js";
++export { HOSTED_INTERACTIVE_API_VERSION, InteractiveMode, RpcClient, runPrintMode, runRpcMode, } from "./modes/index.js";
+ // UI components for extensions
+ export { ArminComponent, AssistantMessageComponent, BashExecutionComponent, BorderedLoader, BranchSummaryMessageComponent, CompactionSummaryMessageComponent, CustomEditor, CustomMessageComponent, DynamicBorder, ExtensionEditorComponent, ExtensionInputComponent, ExtensionSelectorComponent, FooterComponent, keyHint, keyText, LoginDialogComponent, ModelSelectorComponent, OAuthSelectorComponent, rawKeyHint, renderDiff, SessionSelectorComponent, SettingsSelectorComponent, ShowImagesSelectorComponent, SkillInvocationMessageComponent, ThemeSelectorComponent, ThinkingSelectorComponent, ToolExecutionComponent, TreeSelectorComponent, truncateToVisualLines, UserMessageComponent, UserMessageSelectorComponent, } from "./modes/interactive/components/index.js";
+ // Theme utilities for custom tools and extensions
+@@ -51,4 +51,4 @@ export { formatDimensionNote, resizeImage } from "./utils/image-resize.js";
+ export { detectSupportedImageMimeTypeFromFile } from "./utils/mime.js";
+ // Shell utilities
+ export { getPowerShellConfig, getShellConfig, SHELL_COMMAND_ENV_VAR } from "./utils/shell.js";
+-//# sourceMappingURL=index.js.map
+\ No newline at end of file
++//# sourceMappingURL=index.js.map
 diff --git a/dist/modes/index.d.ts b/dist/modes/index.d.ts
-index 8a7c644..f96201a 100644
+index 8a7c644..dd5f0b1 100644
 --- a/dist/modes/index.d.ts
 +++ b/dist/modes/index.d.ts
 @@ -1,10 +1,10 @@
@@ -74,7 +94,7 @@ index 8a7c644..f96201a 100644
   * Run modes for the coding agent.
   */
 -export { InteractiveMode, type InteractiveModeOptions } from "./interactive/interactive-mode.ts";
-+export { type HostedInteractiveAction, type HostedInteractiveHostV1, InteractiveMode, type InteractiveModeOptions } from "./interactive/interactive-mode.ts";
++export { HOSTED_INTERACTIVE_API_VERSION, type HostedInteractiveAction, type HostedInteractiveHostV1, InteractiveMode, type InteractiveModeOptions } from "./interactive/interactive-mode.ts";
  export type { JsonAgentSessionEvent } from "./json-event.ts";
  export { type PrintModeOptions, runPrintMode } from "./print-mode.ts";
  export { type ModelInfo, RpcClient, type RpcClientOptions, type RpcEventListener } from "./rpc/rpc-client.ts";
@@ -83,14 +103,32 @@ index 8a7c644..f96201a 100644
 -//# sourceMappingURL=index.d.ts.map
 \ No newline at end of file
 +//# sourceMappingURL=index.d.ts.map
+diff --git a/dist/modes/index.js b/dist/modes/index.js
+index 10528c3..a18d2c3 100644
+--- a/dist/modes/index.js
++++ b/dist/modes/index.js
+@@ -1,8 +1,8 @@
+ /**
+  * Run modes for the coding agent.
+  */
+-export { InteractiveMode } from "./interactive/interactive-mode.js";
++export { HOSTED_INTERACTIVE_API_VERSION, InteractiveMode } from "./interactive/interactive-mode.js";
+ export { runPrintMode } from "./print-mode.js";
+ export { RpcClient } from "./rpc/rpc-client.js";
+ export { runRpcMode } from "./rpc/rpc-mode.js";
+-//# sourceMappingURL=index.js.map
+\ No newline at end of file
++//# sourceMappingURL=index.js.map
 diff --git a/dist/modes/interactive/interactive-mode.d.ts b/dist/modes/interactive/interactive-mode.d.ts
-index 0064737..4fca172 100644
+index 0064737..9d998d1 100644
 --- a/dist/modes/interactive/interactive-mode.d.ts
 +++ b/dist/modes/interactive/interactive-mode.d.ts
-@@ -21,10 +21,25 @@ export declare function formatResumeCommand(sessionManager: SessionManager): str
+@@ -21,10 +21,27 @@ export declare function formatResumeCommand(sessionManager: SessionManager): str
   * a relative path in them would point elsewhere, and a session without its restrictions must not come back.
   */
  export declare function getProgramResumeCommand(sessionManager: SessionManager, resumeFlags: readonly string[]): ProgramResumeCommand | undefined;
++/** Check this package-root export before constructing a hosted view or acquiring a terminal. */
++export declare const HOSTED_INTERACTIVE_API_VERSION: 1;
 +export type HostedInteractiveAction =
 +    | { type: "text"; text: string }
 +    | { type: "steer"; text: string }
@@ -98,7 +136,7 @@ index 0064737..4fca172 100644
 +    | { type: "quit" }
 +    | { type: "command"; name: string; args: string };
 +export interface HostedInteractiveHostV1 {
-+    readonly version: 1;
++    readonly version: typeof HOSTED_INTERACTIVE_API_VERSION;
 +    /** Additional slash command names (without '/'); lowercase ASCII letters, digits and hyphens, starting with a letter. steer, abort and quit are reserved. */
 +    readonly commands?: readonly string[];
 +    /** Calls may overlap (e.g. abort while a prompt is pending). Treat text as literal. Host owns dispatch, cancellation and runtime lifetime. Throw/reject to display an error. */
@@ -113,7 +151,7 @@ index 0064737..4fca172 100644
      /** Providers that were migrated to auth.json (shows warning) */
      migratedProviders?: string[];
      /** Diagnostics collected before the interactive TUI was initialized. */
-@@ -43,7 +58,7 @@ export interface InteractiveModeOptions {
+@@ -43,7 +60,7 @@ export interface InteractiveModeOptions {
      verbose?: boolean;
      /** TUI layout mode. */
      tuiMode?: TuiMode;
@@ -122,7 +160,7 @@ index 0064737..4fca172 100644
      initialThemeSetting?: string;
      /** Terminal implementation. Defaults to the current process terminal. */
      terminal?: Terminal;
-@@ -148,6 +163,7 @@ export declare class InteractiveMode {
+@@ -148,6 +165,7 @@ export declare class InteractiveMode {
      private builtInHeader;
      private customHeader;
      private options;
@@ -130,7 +168,7 @@ index 0064737..4fca172 100644
      private readonly onRightClickPaste;
      private autoTrustOnReloadCwd;
      private themeController;
-@@ -165,6 +181,13 @@ export declare class InteractiveMode {
+@@ -165,6 +183,15 @@ export declare class InteractiveMode {
      private mountInteractiveTui;
      private stopInteractiveTui;
      private switchTuiMode;
@@ -140,11 +178,13 @@ index 0064737..4fca172 100644
 +    private initHosted;
 +    /** Hosted only. Input starts disabled; enabling it never replays input received while disabled. */
 +    setHostedReady(ready?: boolean): void;
++    /** Hosted only. Append literal multiline transcript feedback (not a session entry). No-op before init or after stop. */
++    showHostedFeedback(text: string, level?: "status" | "warning" | "error"): void;
 +    /** In hosted mode, mount the UI and subscribe to runtime events without enabling input. */
      init(): Promise<void>;
      /**
       * Update terminal title with session name and cwd.
-@@ -173,6 +196,7 @@ export declare class InteractiveMode {
+@@ -173,6 +200,7 @@ export declare class InteractiveMode {
      /**
       * Run the interactive mode. This is the main entry point.
       * Initializes the UI, shows warnings, processes initial messages, and starts the interactive loop.
@@ -152,7 +192,7 @@ index 0064737..4fca172 100644
       */
      run(): Promise<void>;
      private checkForPackageUpdates;
-@@ -532,6 +556,7 @@ export declare class InteractiveMode {
+@@ -532,6 +560,7 @@ export declare class InteractiveMode {
      private handleDementedDelves;
      private handleBashCommand;
      private handleCompactCommand;
@@ -163,7 +203,7 @@ index 0064737..4fca172 100644
 \ No newline at end of file
 +//# sourceMappingURL=interactive-mode.d.ts.map
 diff --git a/dist/modes/interactive/interactive-mode.js b/dist/modes/interactive/interactive-mode.js
-index 0638590..2bd9551 100644
+index 0638590..6ec347e 100644
 --- a/dist/modes/interactive/interactive-mode.js
 +++ b/dist/modes/interactive/interactive-mode.js
 @@ -8,7 +8,7 @@ import * as os from "node:os";
@@ -184,7 +224,28 @@ index 0638590..2bd9551 100644
  import { InteractiveThemeController } from "./theme/theme-controller.js";
  import { createInteractiveTui, createInteractiveTuiReference } from "./tui-renderer.js";
  export { createInteractiveTui, createInteractiveTuiReference } from "./tui-renderer.js";
-@@ -429,6 +429,7 @@ export class InteractiveMode {
+@@ -310,6 +310,20 @@ function getDroppedReasoning(message) {
+     }
+     return undefined;
+ }
++export const HOSTED_INTERACTIVE_API_VERSION = 1;
++const HOSTED_UNSUPPORTED_SHORTCUTS = [
++    ["app.suspend", "Suspend"],
++    ["app.thinking.cycle", "Thinking level shortcuts"],
++    ["app.thinking.toggle", "Thinking display shortcut"],
++    ["app.model.cycleForward", "Model shortcuts"],
++    ["app.model.cycleBackward", "Model shortcuts"],
++    ["app.model.select", "Model shortcuts"],
++    ["app.editor.external", "External editor"],
++    ["app.message.copy", "Clipboard copy"],
++    ["app.message.followUp", "Follow-up shortcut"],
++    ["app.message.dequeue", "Queue edit shortcut"],
++];
++const HOSTED_PASTE_ERROR = "Clipboard and image paste are not supported in hosted mode; use terminal text paste";
+ export class InteractiveMode {
+     runtimeHost;
+     renderer;
+@@ -429,6 +443,7 @@ export class InteractiveMode {
      // Custom header from extension (undefined = use built-in header)
      customHeader = undefined;
      options;
@@ -192,13 +253,13 @@ index 0638590..2bd9551 100644
      onRightClickPaste = () => {
          void this.handleRightClickPaste();
      };
-@@ -448,6 +449,29 @@ export class InteractiveMode {
+@@ -448,6 +463,29 @@ export class InteractiveMode {
          return this.session.settingsManager;
      }
      constructor(runtimeHost, options = {}) {
 +        if (options.hosted !== undefined) {
 +            const host = options.hosted;
-+            if (host?.version !== 1 || typeof host.onAction !== "function") {
++            if (host?.version !== HOSTED_INTERACTIVE_API_VERSION || typeof host.onAction !== "function") {
 +                throw new Error("Expected InteractiveMode hosted API v1");
 +            }
 +            for (const key of ["initialMessage", "initialImages", "initialMessages", "programResumeToken", "programResumeFlags", "autoTrustOnReloadCwd"]) {
@@ -222,7 +283,7 @@ index 0638590..2bd9551 100644
          this.runtimeHost = runtimeHost;
          setCapabilityOverrides(this.settingsManager.getTerminalCapabilityOverrides());
          const tuiMode = options.tuiMode ?? this.settingsManager.getTuiMode();
-@@ -456,21 +480,24 @@ export class InteractiveMode {
+@@ -456,21 +494,24 @@ export class InteractiveMode {
          if (options.programResumeToken) {
              this.programResume = new ProgramResumeReporter(options.programResumeToken, () => this.ui.terminal, () => getProgramResumeCommand(this.sessionManager, options.programResumeFlags ?? []));
          }
@@ -253,11 +314,11 @@ index 0638590..2bd9551 100644
 +            hosted: !!this.hosted,
              terminal: options.terminal,
 -            onRightClickPaste: this.onRightClickPaste,
-+            onRightClickPaste: this.hosted ? undefined : this.onRightClickPaste,
++            onRightClickPaste: this.hosted ? () => this.showHostedFeedback(HOSTED_PASTE_ERROR, "warning") : this.onRightClickPaste,
              fullscreenCopyOnSelect: this.settingsManager.getFullscreenCopyOnSelect(),
              fullscreenWheelScrollLines: this.settingsManager.getFullscreenWheelScrollLines(),
          });
-@@ -487,7 +514,7 @@ export class InteractiveMode {
+@@ -487,7 +528,7 @@ export class InteractiveMode {
          this.statusContainer = new Container();
          this.widgetContainerAbove = new Container();
          this.widgetContainerBelow = new Container();
@@ -266,7 +327,7 @@ index 0638590..2bd9551 100644
          setKeybindings(this.keybindings);
          const editorPaddingX = this.settingsManager.getEditorPaddingX();
          const autocompleteMaxVisible = this.settingsManager.getAutocompleteMaxVisible();
-@@ -499,7 +526,7 @@ export class InteractiveMode {
+@@ -499,7 +540,7 @@ export class InteractiveMode {
          this.editor = this.defaultEditor;
          this.editorContainer = new Container();
          this.editorContainer.addChild(this.editor);
@@ -275,7 +336,7 @@ index 0638590..2bd9551 100644
          this.footer = new FooterComponent(this.session, this.footerDataProvider);
          this.footer.setAutoCompactEnabled(this.session.autoCompactionEnabled);
          this.footerContainer = new Container();
-@@ -507,6 +534,10 @@ export class InteractiveMode {
+@@ -507,6 +548,10 @@ export class InteractiveMode {
          // Load hide thinking block setting
          this.hideThinkingBlock = this.settingsManager.getHideThinkingBlock();
          this.outputPad = this.settingsManager.getOutputPad();
@@ -286,7 +347,7 @@ index 0638590..2bd9551 100644
          // Register themes from resource loader and initialize
          setRegisteredThemes(this.session.resourceLoader.getThemes().themes);
          this.themeController = new InteractiveThemeController(this.ui, {
-@@ -759,20 +790,7 @@ export class InteractiveMode {
+@@ -759,20 +804,7 @@ export class InteractiveMode {
          }
          return true;
      }
@@ -308,7 +369,7 @@ index 0638590..2bd9551 100644
          // Keep one component tree and remount it when changing renderers.
          this.renderWidgets(); // Initialize with default spacer
          const viewport = createChatViewport({
-@@ -798,6 +816,115 @@ export class InteractiveMode {
+@@ -798,6 +830,142 @@ export class InteractiveMode {
              this.widgetContainerBelow,
              this.footerContainer,
          ]);
@@ -319,6 +380,22 @@ index 0638590..2bd9551 100644
 +        if (!this.hosted.ended)
 +            this.hosted.ready = ready;
 +    }
++    showHostedFeedback(text, level = "status") {
++        if (!this.hosted)
++            throw new Error("InteractiveMode is not hosted");
++        if (!this.isInitialized || this.hosted.ended)
++            return;
++        const literal = TuiLayouts.stripTerminalSequences(text).split(/\r?\n/).map(TuiLayouts.replaceControlCharacters).join("\n");
++        if (level === "error")
++            this.showError(literal);
++        else if (level === "warning")
++            this.showWarning(literal);
++        else {
++            this.chatContainer.addChild(new Spacer(1));
++            this.chatContainer.addChild(new ThemedText(() => theme.fg("dim", literal), this.outputPad, 0));
++            this.ui.requestRender();
++        }
++    }
 +    async dispatchHosted(action) {
 +        const { host, ready, ended } = this.hosted;
 +        if (!ready || ended || !this.isInitialized)
@@ -327,8 +404,7 @@ index 0638590..2bd9551 100644
 +            await host.onAction(action);
 +        }
 +        catch (error) {
-+            if (!this.hosted.ended)
-+                this.showError(error instanceof Error ? error.message : String(error));
++            this.showHostedFeedback(error instanceof Error ? error.message : String(error), "error");
 +        }
 +    }
 +    submitHosted(text) {
@@ -371,11 +447,23 @@ index 0638590..2bd9551 100644
 +                    return;
 +                }
 +                if (matchesKey(data, "ctrl+c")) {
-+                    this.defaultEditor.setText("");
++                    if (this.defaultEditor.getText() !== "")
++                        this.defaultEditor.setText("");
++                    else
++                        void this.dispatchHosted({ type: "abort" });
 +                    return;
 +                }
 +                if (matchesKey(data, "ctrl+o")) {
 +                    this.toggleToolOutputExpansion();
++                    return;
++                }
++                if (this.keybindings.matches(data, "app.clipboard.pasteImage")) {
++                    this.showHostedFeedback(HOSTED_PASTE_ERROR, "warning");
++                    return;
++                }
++                const unsupported = HOSTED_UNSUPPORTED_SHORTCUTS.find(([action]) => this.keybindings.matches(data, action));
++                if (unsupported || matchesKey(data, "shift+ctrl+d")) {
++                    this.showHostedFeedback(`${unsupported?.[1] ?? "Debug shortcut"} is not supported in hosted mode`, "warning");
 +                    return;
 +                }
 +            }
@@ -387,7 +475,7 @@ index 0638590..2bd9551 100644
 +            if (this.hosted.ready && !this.hosted.ended)
 +                handleTerminalInput(data);
 +        };
-+        this.headerContainer.addChild(new Text("Pi hosted · /steer <text> · Esc / /abort · /quit", 1, 0));
++        this.headerContainer.addChild(new Text("Pi hosted · /steer <text> · Esc or /abort · /quit or empty Ctrl+D", 1, 0));
 +        this.renderSessionEntries(this.sessionManager.buildContextEntries(), { updateFooter: true });
 +        this.showRuntimeDiagnostics(this.options.startupDiagnostics ?? []);
 +        this.ui.setFocus(this.defaultEditor);
@@ -424,7 +512,7 @@ index 0638590..2bd9551 100644
          // Accept text while startup completes, but only enable interrupt, exit, and submission feedback.
          this.defaultEditor.onAction("app.clear", () => this.handleCtrlC());
          this.defaultEditor.onCtrlD = () => this.handleCtrlD();
-@@ -933,6 +1060,8 @@ export class InteractiveMode {
+@@ -933,6 +1101,8 @@ export class InteractiveMode {
       */
      async run() {
          await this.init();
@@ -433,7 +521,7 @@ index 0638590..2bd9551 100644
          if (!process.env.PI_OFFLINE) {
              const controller = new AbortController();
              const timeout = setTimeout(() => controller.abort(), 15_000);
-@@ -1876,9 +2005,13 @@ export class InteractiveMode {
+@@ -1876,9 +2046,13 @@ export class InteractiveMode {
       * whatever this returns, so they never reach into the tool registry themselves.
       */
      getRegisteredToolDefinition(toolName) {
@@ -447,7 +535,7 @@ index 0638590..2bd9551 100644
          return [this.mermaidMarkdownTransformer, ...this.session.extensionRunner.getMarkdownTransformers()];
      }
      /** Markdown of a changelog or release note that runs the Markdown transformers of the `changelog` type. */
-@@ -2915,6 +3048,8 @@ export class InteractiveMode {
+@@ -2915,6 +3089,8 @@ export class InteractiveMode {
          });
      }
      async handleEvent(event) {
@@ -456,7 +544,7 @@ index 0638590..2bd9551 100644
          if (!this.isInitialized) {
              await this.init();
          }
-@@ -3029,7 +3164,7 @@ export class InteractiveMode {
+@@ -3029,7 +3205,7 @@ export class InteractiveMode {
                          if (content.type === "toolCall") {
                              if (!this.pendingTools.has(content.id)) {
                                  const component = new ToolExecutionComponent(content.name, content.id, content.arguments, {
@@ -465,7 +553,7 @@ index 0638590..2bd9551 100644
                                      imageWidthCells: this.settingsManager.getImageWidthCells(),
                                      outputPad: this.outputPad,
                                  }, this.getRegisteredToolDefinition(content.name), this.ui, this.sessionManager.getCwd());
-@@ -3060,7 +3195,10 @@ export class InteractiveMode {
+@@ -3060,7 +3236,10 @@ export class InteractiveMode {
                              retryAttempt > 0
                                  ? `Aborted after ${retryAttempt} retry attempt${retryAttempt > 1 ? "s" : ""}`
                                  : "Operation aborted";
@@ -477,7 +565,7 @@ index 0638590..2bd9551 100644
                      }
                      this.streamingComponent.updateContent(this.streamingMessage, false);
                      if (this.streamingMessage.stopReason === "aborted" || this.streamingMessage.stopReason === "error") {
-@@ -3074,7 +3212,8 @@ export class InteractiveMode {
+@@ -3074,7 +3253,8 @@ export class InteractiveMode {
                              });
                          }
                          this.pendingTools.clear();
@@ -487,7 +575,7 @@ index 0638590..2bd9551 100644
                      }
                      else {
                          // Args are now complete - trigger diff computation for edit tools
-@@ -3082,7 +3221,8 @@ export class InteractiveMode {
+@@ -3082,7 +3262,8 @@ export class InteractiveMode {
                              component.setArgsComplete();
                          }
                          this.maybeShowThinkingDropNotice(this.streamingMessage);
@@ -497,7 +585,7 @@ index 0638590..2bd9551 100644
                      }
                      this.streamingComponent = undefined;
                      this.streamingMessage = undefined;
-@@ -3100,7 +3240,7 @@ export class InteractiveMode {
+@@ -3100,7 +3281,7 @@ export class InteractiveMode {
                  let component = this.pendingTools.get(event.toolCallId);
                  if (!component) {
                      component = new ToolExecutionComponent(event.toolName, event.toolCallId, event.args, {
@@ -506,7 +594,7 @@ index 0638590..2bd9551 100644
                          imageWidthCells: this.settingsManager.getImageWidthCells(),
                          outputPad: this.outputPad,
                      }, this.getRegisteredToolDefinition(event.toolName), this.ui, this.sessionManager.getCwd());
-@@ -3121,7 +3261,7 @@ export class InteractiveMode {
+@@ -3121,7 +3302,7 @@ export class InteractiveMode {
                  break;
              }
              case "tool_execution_end": {
@@ -515,7 +603,7 @@ index 0638590..2bd9551 100644
                      this.maybeShowInstallChangeWarning();
                  const component = this.pendingTools.get(event.toolCallId);
                  if (component) {
-@@ -3148,17 +3288,20 @@ export class InteractiveMode {
+@@ -3148,17 +3329,20 @@ export class InteractiveMode {
                  // The session records deferred user bash results when the run settles; show them there too.
                  this.flushPendingBashComponents();
                  this.ui.requestRender();
@@ -541,7 +629,7 @@ index 0638590..2bd9551 100644
                  const colorFn = isEmbeddedStatus(this.editor)
                      ? (text) => (this.editor.borderColor ?? theme.getThinkingBorderColor(this.session.thinkingLevel || "off"))(text)
                      : undefined;
-@@ -3211,16 +3354,19 @@ export class InteractiveMode {
+@@ -3211,16 +3395,19 @@ export class InteractiveMode {
                          this.chatContainer.addChild(new ThemedText(() => theme.fg("error", errorMessage), 1, 0));
                      }
                  }
@@ -566,7 +654,7 @@ index 0638590..2bd9551 100644
                  this.showStatusIndicator(new RetryStatusIndicator(this.ui, event.attempt, event.maxAttempts, event.delayMs));
                  this.ui.requestRender();
                  break;
-@@ -3314,6 +3460,8 @@ export class InteractiveMode {
+@@ -3314,6 +3501,8 @@ export class InteractiveMode {
          this.ui.requestRender();
      }
      addCustomEntryToChat(entry) {
@@ -575,7 +663,7 @@ index 0638590..2bd9551 100644
          const renderer = this.session.extensionRunner.getEntryRenderer(entry.customType);
          if (!renderer) {
              return;
-@@ -3346,7 +3494,7 @@ export class InteractiveMode {
+@@ -3346,7 +3535,7 @@ export class InteractiveMode {
              }
              case "custom": {
                  if (message.display) {
@@ -584,7 +672,7 @@ index 0638590..2bd9551 100644
                      const component = new CustomMessageComponent(message, renderer, this.getMarkdownThemeWithSettings(), this.outputPad, this.getMarkdownTransformers(), options?.messageId, options?.timestamp);
                      component.setExpanded(this.toolOutputExpanded);
                      this.chatContainer.addChild(component);
-@@ -3417,7 +3565,7 @@ export class InteractiveMode {
+@@ -3417,7 +3606,7 @@ export class InteractiveMode {
          const renderedPendingTools = new Map();
          // Cache misses are not persisted, unlike successful cache-warming usage.
          // Re-derive them and inject them after the assistant messages that paid for them.
@@ -593,7 +681,7 @@ index 0638590..2bd9551 100644
              ? collectCacheMisses(this.sessionManager.getEntries(), this.session.modelRuntime)
              : new Map();
          if (options.updateFooter) {
-@@ -3449,7 +3597,7 @@ export class InteractiveMode {
+@@ -3449,7 +3638,7 @@ export class InteractiveMode {
                  for (const content of message.content) {
                      if (content.type === "toolCall") {
                          const component = new ToolExecutionComponent(content.name, content.id, content.arguments, {
@@ -602,7 +690,7 @@ index 0638590..2bd9551 100644
                              imageWidthCells: this.settingsManager.getImageWidthCells(),
                              outputPad: this.outputPad,
                          }, this.getRegisteredToolDefinition(content.name), this.ui, this.sessionManager.getCwd());
-@@ -6205,12 +6353,18 @@ export class InteractiveMode {
+@@ -6205,12 +6394,18 @@ export class InteractiveMode {
          }
      }
      stop(fullscreenExitOutput = this.settingsManager.getFullscreenExitOutput()) {
@@ -622,7 +710,7 @@ index 0638590..2bd9551 100644
          this.clearExtensionTerminalInputListeners();
          this.footer.dispose();
          this.footerDataProvider.dispose();
-@@ -6218,10 +6372,13 @@ export class InteractiveMode {
+@@ -6218,10 +6413,13 @@ export class InteractiveMode {
              this.unsubscribe();
          }
          if (this.isInitialized) {
