@@ -1,9 +1,11 @@
 import { isAbsolute, join } from 'node:path';
 import {
-  createAgentSession,
+  AgentSessionRuntime,
+  createAgentSessionFromServices,
   ModelRuntime,
   SettingsManager,
   type AgentSessionEvent,
+  type AgentSessionServices,
 } from '@earendil-works/pi-coding-agent';
 import type { Delivery, MessageId, SessionId } from '../core/engine.js';
 import { agentMessage, readDelivery } from '../core/mail.js';
@@ -43,7 +45,7 @@ export function validateWorkerRole(role: RoleSpec) {
 
 const problem = (reason: unknown) => (reason instanceof Error ? reason.message : String(reason));
 
-export async function openWorkerSession(options: {
+export async function openRuntimeSession(options: {
   locked: LockedSession;
   agentDir: string;
   role: RoleSpec;
@@ -117,17 +119,21 @@ export async function openWorkerSession(options: {
     parent,
   );
   const tools = [...role.tools, ...customTools.map((tool) => tool.name)];
-  const { session } = await createAgentSession({
+  const services: AgentSessionServices = {
     cwd: workspace,
     agentDir,
-    sessionManager: locked.manager,
     modelRuntime,
-    ...(model ? { model } : {}),
-    ...(role.thinking !== undefined ? { thinkingLevel: role.thinking } : {}),
     settingsManager,
     resourceLoader: childResourceLoader(
       `Your address is ${id}. ${parent ? `Your final answer goes to your parent ${parent}.` : 'Your final answer goes to the user.'}\n${role.prompt}`,
     ),
+    diagnostics: [],
+  };
+  const { session, modelFallbackMessage } = await createAgentSessionFromServices({
+    services,
+    sessionManager: locked.manager,
+    ...(model ? { model } : {}),
+    ...(role.thinking !== undefined ? { thinkingLevel: role.thinking } : {}),
     tools,
     noTools: 'all',
     customTools,
@@ -138,7 +144,22 @@ export async function openWorkerSession(options: {
   }
   // An existing transcript may have deactivated some still-authorized tools. The role defines
   // the current allowlist, not historical toggles. The SDK's allowlist also blocks other tools.
-  session.setActiveToolsByName(tools);
+  try {
+    session.setActiveToolsByName(tools);
+  } catch (error) {
+    session.dispose();
+    throw error;
+  }
+  // The hosted view displays this exact session. Only Manager may replace a runtime.
+  const runtime = new AgentSessionRuntime(
+    session,
+    services,
+    () => {
+      throw new Error('Dokana sessions cannot be replaced through Pi');
+    },
+    services.diagnostics,
+    modelFallbackMessage,
+  );
 
   function emit(event: AgentEvent) {
     options.event(event);
@@ -337,6 +358,7 @@ export async function openWorkerSession(options: {
     }
   }
   return {
+    runtime,
     admit(input: unknown) {
       validateInput(input);
       if (closing || run || !session.isIdle)
@@ -375,6 +397,10 @@ export async function openWorkerSession(options: {
       else run.pending.push(input);
     },
     abort,
+    gate() {
+      closing = true;
+      abort();
+    },
     async close() {
       closing = true;
       try {

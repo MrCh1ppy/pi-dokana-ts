@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { Worker } from 'node:worker_threads';
+import { Worker, type MessagePort } from 'node:worker_threads';
 import { startTiming, type TimingSink } from '../core/metrics.js';
 import { RpcError, RpcPeer } from '../core/rpc.js';
 import type { Point } from '../core/wire.js';
@@ -11,53 +11,40 @@ import type {
   AgentPrepare,
   AgentPrepared,
   AgentToolCall,
+  AgentWorkerIdentity,
 } from './protocol.js';
 
-export interface AgentWorkerHandlers {
+export interface RuntimeHandlers {
   event(event: AgentEvent): void;
   tool(call: AgentToolCall): unknown;
   fault(error: Error): void;
 }
 
-const SHUTDOWN_GRACE_MS = 5_000;
+export type AgentWorkerHandlers = RuntimeHandlers;
 
-export class AgentWorkerClient {
-  private readonly worker: Worker;
+export interface RuntimePeer {
+  prepare(options: AgentPrepare): Promise<AgentPrepared>;
+  activate(options: AgentActivation): Promise<void>;
+  position(): Promise<Point>;
+  admit(input: AgentInput): Promise<void>;
+  steer(input: AgentInput): Promise<void>;
+  abort(): Promise<void>;
+  close(): Promise<void>;
+}
+
+export class PortRuntimePeer implements RuntimePeer {
   private readonly peer: RpcPeer;
   private closing: Promise<void> | undefined;
   private failure: Error | undefined;
-  private exitCode: number | undefined;
-  private readonly timing: TimingSink | undefined;
 
   constructor(
-    epoch: string,
-    handlers: AgentWorkerHandlers,
-    generation: string = randomUUID(),
-    options: { timing?: TimingSink } = {},
+    port: Worker | MessagePort,
+    identity: AgentWorkerIdentity,
+    private readonly handlers: RuntimeHandlers,
+    private readonly dispose: (requestClose: () => Promise<void>) => Promise<void>,
+    private readonly timing?: TimingSink,
   ) {
-    const identity = { epoch, generation };
-    const rpcEpoch = agentWorkerEpoch(identity);
-    this.timing = options.timing;
-    this.worker = new Worker(new URL('./entry.js', import.meta.url), {
-      workerData: identity,
-      // Entry always executes emitted JS, independently of Manager's process flags/loaders.
-      execArgv: [],
-    });
-    // Confirm exit before RpcPeer announces TRANSPORT failure and Manager begins retirement.
-    this.worker.once('exit', (code) => {
-      this.exitCode = code;
-    });
-    const noteFault = (error: Error) => {
-      if (this.failure) return;
-      this.failure = error;
-      if (this.closing) return;
-      try {
-        handlers.fault(error);
-      } catch {
-        // Diagnostics cannot hide a failed worker or cause an uncaught EventEmitter error.
-      }
-    };
-    this.peer = new RpcPeer(this.worker, rpcEpoch, {
+    this.peer = new RpcPeer(port, agentWorkerEpoch(identity), {
       request: (op, arg) => {
         if (op !== 'tool' || this.failure || this.closing)
           throw new RpcError('Agent Worker tool request unavailable', 'not-applied', 'CLOSED');
@@ -67,11 +54,20 @@ export class AgentWorkerClient {
         if (op !== 'agent') throw new Error(`Unexpected Agent Worker event: ${op}`);
         if (!this.failure) handlers.event(arg as AgentEvent);
       },
-      fault: noteFault,
+      fault: this.noteFault,
     });
-    // RpcPeer detaches error listeners at its first fault; keep a guard until thread exit.
-    this.worker.on('error', noteFault);
   }
+
+  protected readonly noteFault = (error: Error) => {
+    if (this.failure) return;
+    this.failure = error;
+    if (this.closing) return;
+    try {
+      this.handlers.fault(error);
+    } catch {
+      // Diagnostics cannot hide a failed runtime or cause an uncaught EventEmitter error.
+    }
+  };
 
   private async call<T>(op: string, payload?: unknown): Promise<T> {
     if (this.closing || this.failure)
@@ -109,68 +105,110 @@ export class AgentWorkerClient {
   }
 
   close(): Promise<void> {
-    this.closing ??= this.dispose();
+    this.closing ??= this.closePeer();
     return this.closing;
   }
 
-  private async dispose(): Promise<void> {
+  private async closePeer(): Promise<void> {
     const finish = startTiming(this.timing, 'agent.close');
-    let timer: NodeJS.Timeout | undefined;
-    let rejected: RpcError | undefined;
     try {
-      try {
+      await this.dispose(async () => {
         if (this.failure) throw this.failure;
-        await Promise.race([
-          this.peer.call('close', undefined),
-          new Promise<never>((_, reject) => {
-            timer = setTimeout(() => {
-              reject(new Error('Graceful Agent Worker shutdown timed out'));
-            }, SHUTDOWN_GRACE_MS);
-          }),
-        ]);
-      } catch (cause) {
-        if (
-          this.exitCode !== undefined &&
-          cause instanceof RpcError &&
-          cause.code === 'TRANSPORT'
-        ) {
-          // No local forced termination was used. This proves thread exit, not SDK cleanup
-          // or cancellation of external tool effects, and does not resolve pending RPCs.
-          rejected = new RpcError(
-            `Agent Worker already exited (${String(this.exitCode)})`,
-            'unknown',
-            'RUNTIME_EXITED',
-            { cause },
-          );
-        } else {
-          rejected = new RpcError(
-            'Agent Worker did not dispose gracefully',
-            'unknown',
-            'CLOSE_FORCED',
-            {
-              cause,
-            },
-          );
-        }
-      }
-      // Prove thread exit even on failure; a forced exit is NOT evidence that tool cleanup ran.
-      if (this.exitCode === undefined) {
-        try {
-          await this.worker.terminate();
-        } catch (cause) {
-          throw new RpcError(
-            'Agent Worker exit could not be confirmed',
-            'unknown',
-            'CLOSE_FORCED',
-            { cause },
-          );
-        }
-      }
-      if (rejected) throw rejected;
+        await this.peer.call('close', undefined);
+      });
     } finally {
-      clearTimeout(timer);
       this.peer.close();
       finish();
     }
+  }
+}
+
+const SHUTDOWN_GRACE_MS = 5_000;
+
+export class AgentWorkerClient extends PortRuntimePeer {
+  private readonly worker: Worker;
+
+  constructor(
+    epoch: string,
+    handlers: AgentWorkerHandlers,
+    generation: string = randomUUID(),
+    options: { timing?: TimingSink } = {},
+  ) {
+    const identity = { epoch, generation };
+    agentWorkerEpoch(identity); // Reject invalid identities before starting a thread.
+    const worker = new Worker(new URL('./entry.js', import.meta.url), {
+      workerData: identity,
+      execArgv: [],
+    });
+    let exitCode: number | undefined;
+    // Confirm exit before RpcPeer announces TRANSPORT failure and Manager begins retirement.
+    worker.once('exit', (code) => {
+      exitCode = code;
+    });
+    super(
+      worker,
+      identity,
+      handlers,
+      (requestClose) => disposeWorker(worker, () => exitCode, requestClose),
+      options.timing,
+    );
+    // RpcPeer detaches error listeners at its first fault; keep a guard until thread exit.
+    this.worker = worker;
+    this.worker.on('error', this.noteFault);
+  }
+}
+
+async function disposeWorker(
+  worker: Worker,
+  exited: () => number | undefined,
+  requestClose: () => Promise<void>,
+): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  let rejected: RpcError | undefined;
+  try {
+    try {
+      await Promise.race([
+        requestClose(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            reject(new Error('Graceful Agent Worker shutdown timed out'));
+          }, SHUTDOWN_GRACE_MS);
+        }),
+      ]);
+    } catch (cause) {
+      const exitCode = exited();
+      if (exitCode !== undefined && cause instanceof RpcError && cause.code === 'TRANSPORT') {
+        // No local forced termination was used. This proves thread exit, not SDK cleanup
+        // or cancellation of external tool effects, and does not resolve pending RPCs.
+        rejected = new RpcError(
+          `Agent Worker already exited (${String(exitCode)})`,
+          'unknown',
+          'RUNTIME_EXITED',
+          { cause },
+        );
+      } else {
+        rejected = new RpcError(
+          'Agent Worker did not dispose gracefully',
+          'unknown',
+          'CLOSE_FORCED',
+          {
+            cause,
+          },
+        );
+      }
+    }
+    // Prove thread exit even on failure; a forced exit is NOT evidence that tool cleanup ran.
+    if (exited() === undefined) {
+      try {
+        await worker.terminate();
+      } catch (cause) {
+        throw new RpcError('Agent Worker exit could not be confirmed', 'unknown', 'CLOSE_FORCED', {
+          cause,
+        });
+      }
+    }
+    if (rejected) throw rejected;
+  } finally {
+    clearTimeout(timer);
   }
 }
