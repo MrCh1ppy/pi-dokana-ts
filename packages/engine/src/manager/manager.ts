@@ -6,36 +6,30 @@ import type { MessageId, SessionId } from '../core/engine.js';
 import { RpcError } from '../core/rpc.js';
 import type { Change, StoredActor } from '../core/store.js';
 import type { Point, RoleSpec } from '../core/wire.js';
-import { AgentWorkerClient } from '../runtime/client.js';
+import { AgentWorkerClient, type RuntimeHandlers, type RuntimePeer } from '../runtime/client.js';
 import type { AgentEvent, AgentInput, AgentPrepare, AgentToolCall } from '../runtime/protocol.js';
-import { Storage } from '../storage/client.js';
+import { Storage, type StorageClient } from '../storage/client.js';
 import type {
-  Dokana,
+  AdmissionReceipt,
   DokanaChange,
   DokanaEvent,
   DokanaInspection,
-  DokanaRun,
+  ManagedDokana,
   OpenDokanaOptions,
   RunOutcome,
 } from './api.js';
 
-type StoragePeer = Pick<Storage, keyof Storage>;
-type RuntimePeer = Pick<AgentWorkerClient, keyof AgentWorkerClient>;
-export interface ManagerPorts {
+type StoragePeer = Omit<StorageClient, 'prepareRelease'>;
+type RuntimeFactory = (epoch: string, handlers: RuntimeHandlers, generation: string) => RuntimePeer;
+export interface ManagerPorts<Release = void> {
   storage(
     epoch: string,
     change: (event: Change) => void,
     fault: (error: Error) => void,
-  ): StoragePeer;
-  runtime(
-    epoch: string,
-    handlers: {
-      event(event: AgentEvent): void;
-      tool(tool: AgentToolCall): unknown;
-      fault(error: Error): void;
-    },
-    generation: string,
-  ): RuntimePeer;
+  ): StoragePeer & { close(): Promise<Release> };
+  runtime: RuntimeFactory;
+  /** Omitted only for legacy callers that run the root in a Worker too. */
+  root?: RuntimeFactory;
 }
 
 type CompletionPolicy = { mode: 'context' } | { mode: 'result'; target: SessionId };
@@ -61,6 +55,7 @@ interface Run {
 interface Slot {
   id?: SessionId;
   readonly worker: RuntimePeer;
+  readonly root: boolean;
   readonly role: RoleSpec;
   readonly generation: number;
   readonly completion: CompletionPolicy;
@@ -89,6 +84,8 @@ function turnFailure(error: string | undefined) {
   }
 }
 const rejected = (message: string) => new RpcError(message, 'not-applied', 'DENIED');
+const staleRun = () =>
+  new RpcError('No matching run available to steer', 'not-applied', 'STALE_RUN');
 const knownRejection = (error: unknown) =>
   error instanceof RpcError && error.outcome === 'not-applied';
 const nonempty = (value: unknown): value is string => typeof value === 'string' && !!value.trim();
@@ -119,7 +116,7 @@ async function sessionMode(file: string) {
   }
 }
 
-export async function openDokana(options: OpenDokanaOptions): Promise<Dokana> {
+export async function openDokana(options: OpenDokanaOptions): Promise<ManagedDokana> {
   const { timing } = options;
   return startManager(options, {
     storage: (epoch, change, fault) => new Storage(epoch, change, fault, timing),
@@ -128,45 +125,33 @@ export async function openDokana(options: OpenDokanaOptions): Promise<Dokana> {
   });
 }
 
-/** Worker injection is for manager tests, not a public production launch option. */
-export async function startManager(
+/** Shared state machine for legacy and supervised launches. */
+export async function startManager<Release = void>(
   options: OpenDokanaOptions,
-  ports: ManagerPorts,
-): Promise<Dokana> {
-  const workspace = await realpath(options.workspace);
-  await Promise.all(
-    [options.sessionDir, options.state].map((path) =>
-      mkdir(resolve(path), { recursive: true, mode: 0o700 }),
-    ),
-  );
-  const [sessionDir, state] = await Promise.all([
-    realpath(options.sessionDir),
-    realpath(options.state),
-  ]);
-  const file = options.sessionFile
-    ? await explicitPath(options.sessionFile)
-    : join(sessionDir, `${randomUUID()}.jsonl`);
-  if (!options.sessionFile && options.branchLeaf !== undefined)
-    throw rejected('A branch leaf requires an existing session');
-  const engineEpoch = randomUUID();
+  ports: ManagerPorts<Release>,
+  engineEpoch: string = randomUUID(),
+  onEvent?: (event: DokanaEvent) => void,
+): Promise<ManagedDokana<Release>> {
+  let workspace: string;
+  let sessionDir: string;
   const slots = new Map<SessionId, Slot>();
   const owned = new Set<Slot>();
   const recipients = new Map<SessionId, Recipient>();
-  const runs = new Map<SessionId, DokanaRun>();
+  const runs = new Map<SessionId, DokanaInspection['runs'][number] & AdmissionReceipt>();
   const stopped = new Set<SessionId>();
   const paused = new Set<SessionId>();
   const blocking = new Set<SessionId>();
   const listeners = new Set<(event: DokanaEvent) => void>();
+  if (onEvent) listeners.add(onEvent);
   const work = new Set<Promise<unknown>>();
   let phase: 'startup' | 'open' | 'fault' | 'closing' | 'closed' = 'startup';
   let failure: Error | undefined;
   let storageReady = false;
   let unprovenDisposal: unknown;
-  let closing: Promise<void> | undefined;
+  let closing: Promise<Release> | undefined;
   let sequence = 0;
   let durableRevision = 0;
   let workerGeneration = 0;
-  let entryBranch: string | null;
   const entry = structuredClone(options.entry);
   const fallbackModel = structuredClone(entry.model ?? options.defaultModel);
   let cached: Awaited<ReturnType<StoragePeer['snapshot']>> = { sessions: [], messages: [] };
@@ -290,12 +275,13 @@ export async function startManager(
     }
     return slot.closing;
   }
-  function createRuntime(role: RoleSpec, completion: CompletionPolicy): Slot {
+  function createRuntime(role: RoleSpec, parent: SessionId | null): Slot {
     const selected = structuredClone(role);
     const generation = ++workerGeneration;
+    const root = parent === null;
     // The worker callbacks belong to this particular slot, not just to its eventual actor ID.
     const holder: { slot?: Slot } = {};
-    const worker = ports.runtime(
+    const worker = (root ? (ports.root ?? ports.runtime) : ports.runtime)(
       engineEpoch,
       {
         event: (event) => {
@@ -308,6 +294,7 @@ export async function startManager(
         fault: (error) => {
           if (!holder.slot || phase === 'startup') trip(error);
           else if (owns(holder.slot)) isolate(holder.slot, error);
+          else if (root) trip(error);
           else if (
             holder.slot.id &&
             stopped.has(holder.slot.id) &&
@@ -319,7 +306,14 @@ export async function startManager(
       },
       String(generation),
     );
-    const slot: Slot = { role: selected, completion, worker, generation, bound: false };
+    const slot: Slot = {
+      role: selected,
+      completion: compatibilityCompletion(parent),
+      worker,
+      generation,
+      root,
+      bound: false,
+    };
     holder.slot = slot;
     owned.add(slot);
     return slot;
@@ -334,11 +328,16 @@ export async function startManager(
   }
   async function position(slot: Slot): Promise<Point> {
     if (!owns(slot)) throw rejected('Expired runtime');
-    const at = await slot.worker.position();
-    if (!owns(slot)) throw rejected('Expired runtime');
-    if (!slot.point) throw new Error('Runtime is not prepared');
-    assertPosition(at, slot.point);
-    return at;
+    try {
+      const at = await slot.worker.position();
+      if (!owns(slot)) throw rejected('Expired runtime');
+      if (!slot.point) throw new Error('Runtime is not prepared');
+      assertPosition(at, slot.point);
+      return at;
+    } catch (error) {
+      if (slot.root && owns(slot)) isolate(slot, error);
+      throw error;
+    }
   }
   async function activePosition(id: SessionId) {
     const target = slots.get(id);
@@ -352,9 +351,9 @@ export async function startManager(
     }
   }
   async function prepareActor(actor: StoredActor): Promise<Slot> {
-    if (actor.parent && !actor.profile) throw rejected('Child has no trusted profile');
-    const role = actor.profile ? options.profile(actor.profile) : entry;
-    const slot = createRuntime(role, compatibilityCompletion(actor.parent));
+    if (actor.parent === null) throw rejected('Root runtime cannot be replaced');
+    if (!actor.profile) throw rejected('Child has no trusted profile');
+    const slot = createRuntime(options.profile(actor.profile), actor.parent);
     slot.id = actor.id;
     slots.set(actor.id, slot);
     const history = actor.history ?? join(sessionDir, `${randomUUID()}.jsonl`);
@@ -369,15 +368,13 @@ export async function startManager(
       });
       authorize(slot);
       assertPosition(point, { workspace, file: history, pi: actor.pi ?? point.pi });
-      if (actor.parent === null && point.branch !== entryBranch)
-        throw rejected('Root branch changed');
       slot.point = point;
       await write(() => storage.bind(actor.id, point));
       authorize(slot);
       slot.bound = true;
       await slot.worker.activate({
         id: actor.id,
-        ...(actor.parent ? { parent: actor.parent } : {}),
+        parent: actor.parent,
       });
       authorize(slot);
       return slot;
@@ -404,20 +401,24 @@ export async function startManager(
       interrupted: false,
     };
     slot.run = run;
-    runs.set(id, { sessionId: id, generation: run.generation, text: '' });
+    const identity = runIdentity(id, run);
+    runs.set(id, { ...identity, text: '' });
     // Local admission: reset the projection before any streamed output. This does not prove
     // the worker has begun its provider turn (or that the run will complete successfully).
-    publish({ type: 'run_start', sessionId: id, generation: run.generation });
+    publish({ type: 'run_start', ...identity });
     return run;
+  }
+  function runIdentity(id: SessionId, run: Run): AdmissionReceipt {
+    return { sessionId: id, generation: run.generation, runId: run.id };
   }
   function finish(id: SessionId, run: Run, outcome: RunOutcome, reason?: string) {
     const view = runs.get(id);
-    if (view?.generation !== run.generation || view.outcome) return;
+    if (view?.runId !== run.id || view.outcome) return;
     const completion = { outcome, ...(outcome === 'failed' && reason ? { reason } : {}) };
     runs.set(id, { ...view, ...completion });
-    publish({ type: 'run_end', sessionId: id, generation: run.generation, ...completion });
+    publish({ type: 'run_end', ...runIdentity(id, run), ...completion });
   }
-  async function submit(
+  async function admit(
     slot: Slot,
     id: SessionId,
     input:
@@ -443,6 +444,7 @@ export async function startManager(
       }
       throw error;
     }
+    return runIdentity(id, run);
   }
   function receive(slot: Slot, event: AgentEvent) {
     const id = slot.id;
@@ -454,11 +456,11 @@ export async function startManager(
       if (stopped.has(id)) run.releaseIdle();
     }
     if (!owns(slot)) return;
-    const identity = { sessionId: id, generation: run.generation };
+    const identity = runIdentity(id, run);
     if (event.type === 'text') {
       if (run.ending) return;
       const view = runs.get(id);
-      if (view?.generation === run.generation) {
+      if (view?.runId === run.id) {
         runs.set(id, { ...view, text: (view.text + event.delta).slice(-textLimit) });
         publish({ type: 'text', ...identity, text: event.delta });
       }
@@ -543,6 +545,11 @@ export async function startManager(
     const id = slot.id;
     if (!id || !owns(slot)) return;
     const run = slot.run;
+    if (slot.root) {
+      if (run) finish(id, run, 'failed', 'Root runtime fault before run completion');
+      trip(cause);
+      return;
+    }
     paused.add(id);
     const retired = retire(slot, true);
     void retired.catch(trip);
@@ -550,6 +557,7 @@ export async function startManager(
       type: 'session_fault',
       sessionId: id,
       generation: slot.generation,
+      ...(run ? { runId: run.id } : {}),
       message: errorText(cause),
     });
     if (run) finish(id, run, 'failed', 'Runtime fault before run completion');
@@ -657,7 +665,7 @@ export async function startManager(
       attempted = true;
       slot.bound = true;
       if (blocking.has(id) || stopped.has(id)) throw rejected('Recipient is stopping');
-      await submit(slot, id, { kind: 'mail', message: delivery });
+      await admit(slot, id, { kind: 'mail', message: delivery });
       return true;
     } catch (error) {
       if (!isOpen() || stopped.has(id)) return false;
@@ -744,7 +752,7 @@ export async function startManager(
       clearTimeout(timer);
     }
   }
-  function close(): Promise<void> {
+  function close(): Promise<Release> {
     if (!closing) {
       phase = 'closing';
       closing = (async () => {
@@ -772,8 +780,9 @@ export async function startManager(
                   true,
                 );
             }
-          await storage.close();
+          const release = await storage.close();
           phase = 'closed';
+          return release;
         } finally {
           listeners.clear();
         }
@@ -783,13 +792,27 @@ export async function startManager(
   }
 
   try {
+    workspace = await realpath(options.workspace);
+    await Promise.all(
+      [options.sessionDir, options.state].map((path) =>
+        mkdir(resolve(path), { recursive: true, mode: 0o700 }),
+      ),
+    );
+    sessionDir = await realpath(options.sessionDir);
+    const state = await realpath(options.state);
+    const file = options.sessionFile
+      ? await explicitPath(options.sessionFile)
+      : join(sessionDir, `${randomUUID()}.jsonl`);
+    if (!options.sessionFile && options.branchLeaf !== undefined)
+      throw rejected('A branch leaf requires an existing session');
+    startup();
     await storage.lock({ state, workspace, file });
     startup();
     const mode = options.sessionFile ? await sessionMode(file) : 'new';
     startup();
     if (mode === 'new' && options.branchLeaf !== undefined)
       throw rejected('A branch leaf requires an existing session');
-    const rootSlot = createRuntime(entry, compatibilityCompletion(null));
+    const rootSlot = createRuntime(entry, null);
     const prepare: AgentPrepare = {
       workspace,
       agentDir: resolve(options.agentDir),
@@ -803,7 +826,6 @@ export async function startManager(
     startup();
     const root = sessionId(point.pi);
     const branch = point.branch;
-    entryBranch = branch;
     assertPosition(point, { workspace, file, pi: root });
     rootSlot.id = root;
     rootSlot.point = point;
@@ -824,34 +846,67 @@ export async function startManager(
     phase = 'open';
     for (const id of resume) wake(id);
 
+    async function userInput(
+      raw: SessionId,
+      text: string,
+      mode: 'legacy' | 'submit' | 'steer',
+      expected?: string,
+    ) {
+      check();
+      const id = sessionId(raw);
+      if (!nonempty(text)) throw rejected('Empty prompt');
+      if (mode === 'steer' && !nonempty(expected)) throw staleRun();
+      return enqueue(id, async () => {
+        check();
+        let slot = slots.get(id);
+        if (mode === 'steer') {
+          const run = slot?.run;
+          if (
+            !slot ||
+            !run ||
+            run.id !== expected ||
+            run.ending ||
+            run.interrupted ||
+            blocking.has(id) ||
+            stopped.has(id) ||
+            !owns(slot)
+          )
+            throw staleRun();
+        }
+        if (blocking.has(id) || stopped.has(id)) throw rejected('Session is stopping');
+        if (mode === 'submit' && slot?.run)
+          throw new RpcError('Session already has a run', 'not-applied', 'RUN_ACTIVE');
+        if (!slot || paused.has(id)) {
+          const { sessions, messages } = await storage.snapshot();
+          check();
+          const actor = sessions.find((item) => item.id === id && !item.stopped);
+          if (!actor || blocking.has(id) || stopped.has(id)) throw rejected('No live session');
+          if (
+            paused.has(id) &&
+            messages.some((item) => item.to === id && item.state === 'needs_review')
+          )
+            throw rejected('Recipient requires operator review');
+          slot ??= await prepareActor(actor);
+        }
+        if (blocking.has(id) || stopped.has(id)) throw rejected('Session is stopping');
+        paused.delete(id);
+        const receipt = await admit(slot, id, { kind: 'user', text });
+        wake(id);
+        return receipt;
+      });
+    }
+
     return {
       root,
       branch,
       async prompt(raw, text) {
-        check();
-        const id = sessionId(raw);
-        if (!nonempty(text)) throw rejected('Empty prompt');
-        return enqueue(id, async () => {
-          check();
-          if (blocking.has(id) || stopped.has(id)) throw rejected('Session is stopping');
-          let slot = slots.get(id);
-          if (!slot || paused.has(id)) {
-            const { sessions, messages } = await storage.snapshot();
-            check();
-            const actor = sessions.find((item) => item.id === id && !item.stopped);
-            if (!actor || blocking.has(id) || stopped.has(id)) throw rejected('No live session');
-            if (
-              paused.has(id) &&
-              messages.some((item) => item.to === id && item.state === 'needs_review')
-            )
-              throw rejected('Recipient requires operator review');
-            slot ??= await prepareActor(actor);
-          }
-          if (blocking.has(id) || stopped.has(id)) throw rejected('Session is stopping');
-          paused.delete(id);
-          await submit(slot, id, { kind: 'user', text });
-          wake(id);
-        });
+        await userInput(raw, text, 'legacy');
+      },
+      submit(raw, text) {
+        return userInput(raw, text, 'submit');
+      },
+      steer(raw, runId, text) {
+        return userInput(raw, text, 'steer', runId);
       },
       async interrupt(raw) {
         check();
@@ -877,7 +932,7 @@ export async function startManager(
         });
         await request;
       },
-      async inspect(): Promise<DokanaInspection> {
+      async inspect() {
         if (phase !== 'fault') {
           check();
           await track(readSnapshot());
@@ -915,11 +970,6 @@ export async function startManager(
               check();
               if (blocking.has(message.to) || slots.get(message.to)?.run)
                 throw rejected('Recipient is busy');
-              if (message.to === root && !slots.has(root) && choice === 'retry') {
-                const actor = snapshot.sessions.find((item) => item.id === root);
-                if (!actor) throw rejected('No live root');
-                await prepareActor(actor);
-              }
               const at = await activePosition(message.to);
               if (blocking.has(message.to)) throw rejected('Recipient is busy');
               const result = await write(() =>

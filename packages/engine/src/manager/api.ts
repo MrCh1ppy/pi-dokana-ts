@@ -20,28 +20,43 @@ export type RunOutcome = 'success' | 'failed' | 'cancelled';
 interface RunIdentity {
   sessionId: SessionId;
   generation: number;
+  runId: string;
 }
 export type DokanaChange =
   | Change
-  | (RunIdentity &
-      (
+  | (Omit<RunIdentity, 'runId'> & { runId?: string } & (
         | { type: 'text'; text: string }
         | { type: 'tool_start' | 'tool_end'; name: string; callId: string }
         | { type: 'run_start' }
         | { type: 'run_end'; outcome: RunOutcome; reason?: string }
-        | { type: 'session_fault'; message: string }
       ))
+  | ({ type: 'session_fault'; message: string } & Omit<RunIdentity, 'runId'> & { runId?: string })
   | { type: 'fault'; message: string };
 export type DokanaEvent = Readonly<DokanaChange & { engineEpoch: string; sequence: number }>;
 
 export interface DokanaRun {
   readonly sessionId: SessionId;
   readonly generation: number;
+  /** Present on Manager projections; optional for legacy consumers' local views. */
+  readonly runId?: string;
   /** The bounded tail of assistant text projected by this engine. */
   readonly text: string;
   readonly outcome?: RunOutcome;
   /** A display-safe summary for a failed run, not the raw provider error. */
   readonly reason?: string;
+}
+
+export type AdmissionReceipt = Readonly<RunIdentity>;
+
+export interface ManagedDokana<Release = void> extends Omit<Dokana, 'close' | 'inspect'> {
+  /** Start a new run; never implicitly steer. */
+  submit(id: SessionId, text: string): Promise<AdmissionReceipt>;
+  /** Steer only the exact live run named by the caller. */
+  steer(id: SessionId, runId: string, text: string): Promise<AdmissionReceipt>;
+  inspect(): Promise<
+    DokanaInspection & { readonly runs: readonly (DokanaRun & { readonly runId: string })[] }
+  >;
+  close(): Promise<Release>;
 }
 
 export interface DokanaInspection {
