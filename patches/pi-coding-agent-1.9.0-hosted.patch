@@ -1,0 +1,688 @@
+diff --git a/dist/core/footer-data-provider.d.ts b/dist/core/footer-data-provider.d.ts
+index a5cfa0e..afbeb48 100644
+--- a/dist/core/footer-data-provider.d.ts
++++ b/dist/core/footer-data-provider.d.ts
+@@ -31,7 +31,7 @@ export declare class FooterDataProvider {
+     private refreshInFlight;
+     private refreshPending;
+     private disposed;
+-    constructor(cwd: string);
++    constructor(cwd: string, discoverGit?: boolean);
+     /** Current git branch, null if not in repo, "detached" if detached HEAD */
+     getGitBranch(): string | null;
+     /** Extension status texts set via ctx.ui.setStatus() */
+@@ -61,4 +61,4 @@ export declare class FooterDataProvider {
+ }
+ /** Read-only view for extensions - excludes setExtensionStatus, setAvailableProviderCount and dispose */
+ export type ReadonlyFooterDataProvider = Pick<FooterDataProvider, "getGitBranch" | "getExtensionStatuses" | "getAvailableProviderCount" | "onBranchChange">;
+-//# sourceMappingURL=footer-data-provider.d.ts.map
+\ No newline at end of file
++//# sourceMappingURL=footer-data-provider.d.ts.map
+diff --git a/dist/core/footer-data-provider.js b/dist/core/footer-data-provider.js
+index 354936a..cf5cfc3 100644
+--- a/dist/core/footer-data-provider.js
++++ b/dist/core/footer-data-provider.js
+@@ -100,10 +100,12 @@ export class FooterDataProvider {
+     refreshInFlight = false;
+     refreshPending = false;
+     disposed = false;
+-    constructor(cwd) {
++    constructor(cwd, discoverGit = true) {
+         this.cwd = cwd;
+-        this.gitPaths = findGitPaths(cwd);
+-        this.setupGitWatcher();
++        if (discoverGit) {
++            this.gitPaths = findGitPaths(cwd);
++            this.setupGitWatcher();
++        }
+     }
+     /** Current git branch, null if not in repo, "detached" if detached HEAD */
+     getGitBranch() {
+@@ -333,4 +335,4 @@ export class FooterDataProvider {
+         }
+     }
+ }
+-//# sourceMappingURL=footer-data-provider.js.map
+\ No newline at end of file
++//# sourceMappingURL=footer-data-provider.js.map
+diff --git a/dist/index.d.ts b/dist/index.d.ts
+index 69cd52b..1694bfb 100644
+--- a/dist/index.d.ts
++++ b/dist/index.d.ts
+@@ -33,7 +33,7 @@ export type { LoadedMcpConfig, McpExposure, McpServerConfig, McpServerEntry } fr
+ export { createMcpExtension, type McpExtensionOptions, type McpTransportFactory } from "./extensions/mcp/index.ts";
+ export { createToolSearchExtension } from "./extensions/tool-search/index.ts";
+ export { type MainOptions, main } from "./main.ts";
+-export { InteractiveMode, type InteractiveModeOptions, type JsonAgentSessionEvent, type ModelInfo, type PrintModeOptions, RpcClient, type RpcClientOptions, type RpcCommand, type RpcEventListener, type RpcExtensionUIRequest, type RpcExtensionUIResponse, type RpcResponse, type RpcSessionState, runPrintMode, runRpcMode, } from "./modes/index.ts";
++export { type HostedInteractiveAction, type HostedInteractiveHostV1, InteractiveMode, type InteractiveModeOptions, type JsonAgentSessionEvent, type ModelInfo, type PrintModeOptions, RpcClient, type RpcClientOptions, type RpcCommand, type RpcEventListener, type RpcExtensionUIRequest, type RpcExtensionUIResponse, type RpcResponse, type RpcSessionState, runPrintMode, runRpcMode, } from "./modes/index.ts";
+ export { ArminComponent, AssistantMessageComponent, BashExecutionComponent, BorderedLoader, BranchSummaryMessageComponent, CompactionSummaryMessageComponent, CustomEditor, type CustomEditorOptions, CustomMessageComponent, DynamicBorder, ExtensionEditorComponent, ExtensionInputComponent, ExtensionSelectorComponent, FooterComponent, keyHint, keyText, LoginDialogComponent, ModelSelectorComponent, OAuthSelectorComponent, type RenderDiffOptions, rawKeyHint, renderDiff, SessionSelectorComponent, type SettingsCallbacks, type SettingsConfig, SettingsSelectorComponent, ShowImagesSelectorComponent, SkillInvocationMessageComponent, ThemeSelectorComponent, ThinkingSelectorComponent, ToolExecutionComponent, type ToolExecutionOptions, TreeSelectorComponent, truncateToVisualLines, UserMessageComponent, UserMessageSelectorComponent, type VisualTruncateResult, } from "./modes/interactive/components/index.ts";
+ export { getLanguageFromPath, getMarkdownTheme, getSelectListTheme, getSettingsListTheme, highlightCode, initTheme, Theme, type ThemeAppearance, type ThemeBg, type ThemeColor, type ThemeStyle, type ThemeToken, } from "./modes/interactive/theme/theme.ts";
+ export { copyToClipboard } from "./utils/clipboard.ts";
+@@ -42,4 +42,4 @@ export { convertToPng } from "./utils/image-convert.ts";
+ export { formatDimensionNote, type ResizedImage, resizeImage } from "./utils/image-resize.ts";
+ export { detectSupportedImageMimeTypeFromFile } from "./utils/mime.ts";
+ export { getPowerShellConfig, getShellConfig, SHELL_COMMAND_ENV_VAR, type ShellConfig } from "./utils/shell.ts";
+-//# sourceMappingURL=index.d.ts.map
+\ No newline at end of file
++//# sourceMappingURL=index.d.ts.map
+diff --git a/dist/modes/index.d.ts b/dist/modes/index.d.ts
+index 8a7c644..f96201a 100644
+--- a/dist/modes/index.d.ts
++++ b/dist/modes/index.d.ts
+@@ -1,10 +1,10 @@
+ /**
+  * Run modes for the coding agent.
+  */
+-export { InteractiveMode, type InteractiveModeOptions } from "./interactive/interactive-mode.ts";
++export { type HostedInteractiveAction, type HostedInteractiveHostV1, InteractiveMode, type InteractiveModeOptions } from "./interactive/interactive-mode.ts";
+ export type { JsonAgentSessionEvent } from "./json-event.ts";
+ export { type PrintModeOptions, runPrintMode } from "./print-mode.ts";
+ export { type ModelInfo, RpcClient, type RpcClientOptions, type RpcEventListener } from "./rpc/rpc-client.ts";
+ export { runRpcMode } from "./rpc/rpc-mode.ts";
+ export type { RpcCommand, RpcExtensionUIRequest, RpcExtensionUIResponse, RpcResponse, RpcSessionState, } from "./rpc/rpc-types.ts";
+-//# sourceMappingURL=index.d.ts.map
+\ No newline at end of file
++//# sourceMappingURL=index.d.ts.map
+diff --git a/dist/modes/interactive/interactive-mode.d.ts b/dist/modes/interactive/interactive-mode.d.ts
+index 0064737..4fca172 100644
+--- a/dist/modes/interactive/interactive-mode.d.ts
++++ b/dist/modes/interactive/interactive-mode.d.ts
+@@ -21,10 +21,25 @@ export declare function formatResumeCommand(sessionManager: SessionManager): str
+  * a relative path in them would point elsewhere, and a session without its restrictions must not come back.
+  */
+ export declare function getProgramResumeCommand(sessionManager: SessionManager, resumeFlags: readonly string[]): ProgramResumeCommand | undefined;
++export type HostedInteractiveAction =
++    | { type: "text"; text: string }
++    | { type: "steer"; text: string }
++    | { type: "abort" }
++    | { type: "quit" }
++    | { type: "command"; name: string; args: string };
++export interface HostedInteractiveHostV1 {
++    readonly version: 1;
++    /** Additional slash command names (without '/'); lowercase ASCII letters, digits and hyphens, starting with a letter. steer, abort and quit are reserved. */
++    readonly commands?: readonly string[];
++    /** Calls may overlap (e.g. abort while a prompt is pending). Treat text as literal. Host owns dispatch, cancellation and runtime lifetime. Throw/reject to display an error. */
++    onAction(action: HostedInteractiveAction): void | Promise<void>;
++}
+ /**
+  * Options for InteractiveMode initialization.
+  */
+ export interface InteractiveModeOptions {
++    /** Display a fixed, already-constructed runtime. No stock app commands or extension UI bindings. */
++    hosted?: HostedInteractiveHostV1;
+     /** Providers that were migrated to auth.json (shows warning) */
+     migratedProviders?: string[];
+     /** Diagnostics collected before the interactive TUI was initialized. */
+@@ -43,7 +58,7 @@ export interface InteractiveModeOptions {
+     verbose?: boolean;
+     /** TUI layout mode. */
+     tuiMode?: TuiMode;
+-    /** Initial interactive theme setting for this invocation. */
++    /** Initial interactive theme setting for this invocation. Hosted supports only dark (default) or light. */
+     initialThemeSetting?: string;
+     /** Terminal implementation. Defaults to the current process terminal. */
+     terminal?: Terminal;
+@@ -148,6 +163,7 @@ export declare class InteractiveMode {
+     private builtInHeader;
+     private customHeader;
+     private options;
++    private hosted?;
+     private readonly onRightClickPaste;
+     private autoTrustOnReloadCwd;
+     private themeController;
+@@ -165,6 +181,13 @@ export declare class InteractiveMode {
+     private mountInteractiveTui;
+     private stopInteractiveTui;
+     private switchTuiMode;
++    private mountLayout;
++    private dispatchHosted;
++    private submitHosted;
++    private initHosted;
++    /** Hosted only. Input starts disabled; enabling it never replays input received while disabled. */
++    setHostedReady(ready?: boolean): void;
++    /** In hosted mode, mount the UI and subscribe to runtime events without enabling input. */
+     init(): Promise<void>;
+     /**
+      * Update terminal title with session name and cwd.
+@@ -173,6 +196,7 @@ export declare class InteractiveMode {
+     /**
+      * Run the interactive mode. This is the main entry point.
+      * Initializes the UI, shows warnings, processes initial messages, and starts the interactive loop.
++     * In hosted mode, initializes if needed, then waits for stop().
+      */
+     run(): Promise<void>;
+     private checkForPackageUpdates;
+@@ -532,6 +556,7 @@ export declare class InteractiveMode {
+     private handleDementedDelves;
+     private handleBashCommand;
+     private handleCompactCommand;
++    /** Hosted: end this view permanently, detach and wake run() without disposing the runtime or exiting the process. Ignores fullscreenExitOutput. */
+     stop(fullscreenExitOutput?: FullscreenExitOutput): void;
+ }
+-//# sourceMappingURL=interactive-mode.d.ts.map
+\ No newline at end of file
++//# sourceMappingURL=interactive-mode.d.ts.map
+diff --git a/dist/modes/interactive/interactive-mode.js b/dist/modes/interactive/interactive-mode.js
+index 0638590..2bd9551 100644
+--- a/dist/modes/interactive/interactive-mode.js
++++ b/dist/modes/interactive/interactive-mode.js
+@@ -8,7 +8,7 @@ import * as os from "node:os";
+ import * as path from "node:path";
+ import { isRetryableAssistantError, } from "@earendil-works/pi-ai/compat";
+ import * as TuiLayouts from "@earendil-works/pi-tui";
+-import { CombinedAutocompleteProvider, Container, fuzzyFilter, getCapabilities, hyperlink, Markdown, matchesKey, Spacer, setCapabilityOverrides, setKeybindings, Text, TruncatedText, TuiAltScreen, TuiMainScreen, visibleWidth, } from "@earendil-works/pi-tui";
++import { CombinedAutocompleteProvider, Container, Editor, fuzzyFilter, getCapabilities, hyperlink, Markdown, matchesKey, Spacer, setCapabilityOverrides, setKeybindings, Text, TruncatedText, TuiAltScreen, TuiMainScreen, visibleWidth, } from "@earendil-works/pi-tui";
+ import chalk from "chalk";
+ import { spawn } from "child_process";
+ import { APP_NAME, APP_TITLE, CONFIG_DIR_NAME, detectInstallChange, getAgentDir, getAuthPath, getDebugLogPath, getDocsPath, usesDefaultAgentDir, VERSION, } from "../../config.js";
+@@ -92,7 +92,7 @@ import { getModelSearchPenalty, getModelSearchText } from "./model-search.js";
+ import { ProgramResumeReporter } from "./program-resume-reporter.js";
+ import { dialogBlockedStatus, ProgramStatusReporter } from "./program-status-reporter.js";
+ import { shareSession } from "./session-share.js";
+-import { getAvailableThemes, getAvailableThemesWithPaths, getEditorTheme, getMarkdownTheme, getThemeByName, onThemeChange, SYSTEM_THEME_NAME, setRegisteredThemes, stopThemeWatcher, Theme, theme, } from "./theme/theme.js";
++import { getAvailableThemes, getAvailableThemesWithPaths, getEditorTheme, getMarkdownTheme, getThemeByName, initTheme, onThemeChange, SYSTEM_THEME_NAME, setRegisteredThemes, stopThemeWatcher, Theme, theme, } from "./theme/theme.js";
+ import { InteractiveThemeController } from "./theme/theme-controller.js";
+ import { createInteractiveTui, createInteractiveTuiReference } from "./tui-renderer.js";
+ export { createInteractiveTui, createInteractiveTuiReference } from "./tui-renderer.js";
+@@ -429,6 +429,7 @@ export class InteractiveMode {
+     // Custom header from extension (undefined = use built-in header)
+     customHeader = undefined;
+     options;
++    hosted;
+     onRightClickPaste = () => {
+         void this.handleRightClickPaste();
+     };
+@@ -448,6 +449,29 @@ export class InteractiveMode {
+         return this.session.settingsManager;
+     }
+     constructor(runtimeHost, options = {}) {
++        if (options.hosted !== undefined) {
++            const host = options.hosted;
++            if (host?.version !== 1 || typeof host.onAction !== "function") {
++                throw new Error("Expected InteractiveMode hosted API v1");
++            }
++            for (const key of ["initialMessage", "initialImages", "initialMessages", "programResumeToken", "programResumeFlags", "autoTrustOnReloadCwd"]) {
++                if (options[key] !== undefined)
++                    throw new Error(`${key} is not supported in hosted mode`);
++            }
++            if (options.initialThemeSetting !== undefined && !["dark", "light"].includes(options.initialThemeSetting)) {
++                throw new Error("Hosted mode only supports the built-in dark and light themes");
++            }
++            if (host.commands !== undefined && !Array.isArray(host.commands)) {
++                throw new Error("Hosted commands must be an array");
++            }
++            const commands = new Set(host.commands);
++            for (const command of commands) {
++                if (typeof command !== "string" || !/^[a-z][a-z0-9-]*$/.test(command) || ["steer", "abort", "quit"].includes(command)) {
++                    throw new Error("Invalid hosted command name");
++                }
++            }
++            this.hosted = { host, commands, ready: false, ended: false, lifetime: Promise.withResolvers() };
++        }
+         this.runtimeHost = runtimeHost;
+         setCapabilityOverrides(this.settingsManager.getTerminalCapabilityOverrides());
+         const tuiMode = options.tuiMode ?? this.settingsManager.getTuiMode();
+@@ -456,21 +480,24 @@ export class InteractiveMode {
+         if (options.programResumeToken) {
+             this.programResume = new ProgramResumeReporter(options.programResumeToken, () => this.ui.terminal, () => getProgramResumeCommand(this.sessionManager, options.programResumeFlags ?? []));
+         }
+-        this.runtimeHost.setBeforeSessionInvalidate(() => {
+-            this.resetExtensionUI();
+-        });
+-        this.runtimeHost.setRebindSession(async () => {
+-            await this.rebindCurrentSession({ renderBeforeBind: true });
+-            this.themeController.applyFromSettings();
+-            this.showRuntimeDiagnostics(this.runtimeHost.takeUnreportedDiagnostics());
+-        });
++        if (!this.hosted) {
++            this.runtimeHost.setBeforeSessionInvalidate(() => {
++                this.resetExtensionUI();
++            });
++            this.runtimeHost.setRebindSession(async () => {
++                await this.rebindCurrentSession({ renderBeforeBind: true });
++                this.themeController.applyFromSettings();
++                this.showRuntimeDiagnostics(this.runtimeHost.takeUnreportedDiagnostics());
++            });
++        }
+         this.version = VERSION;
+         this.renderer = createInteractiveTui({
+             tuiMode,
+             showHardwareCursor: this.settingsManager.getShowHardwareCursor(),
+-            logDirectory: getAgentDir(),
++            logDirectory: this.hosted ? undefined : getAgentDir(),
++            hosted: !!this.hosted,
+             terminal: options.terminal,
+-            onRightClickPaste: this.onRightClickPaste,
++            onRightClickPaste: this.hosted ? undefined : this.onRightClickPaste,
+             fullscreenCopyOnSelect: this.settingsManager.getFullscreenCopyOnSelect(),
+             fullscreenWheelScrollLines: this.settingsManager.getFullscreenWheelScrollLines(),
+         });
+@@ -487,7 +514,7 @@ export class InteractiveMode {
+         this.statusContainer = new Container();
+         this.widgetContainerAbove = new Container();
+         this.widgetContainerBelow = new Container();
+-        this.keybindings = KeybindingsManager.create();
++        this.keybindings = this.hosted ? new KeybindingsManager() : KeybindingsManager.create();
+         setKeybindings(this.keybindings);
+         const editorPaddingX = this.settingsManager.getEditorPaddingX();
+         const autocompleteMaxVisible = this.settingsManager.getAutocompleteMaxVisible();
+@@ -499,7 +526,7 @@ export class InteractiveMode {
+         this.editor = this.defaultEditor;
+         this.editorContainer = new Container();
+         this.editorContainer.addChild(this.editor);
+-        this.footerDataProvider = new FooterDataProvider(this.sessionManager.getCwd());
++        this.footerDataProvider = new FooterDataProvider(this.sessionManager.getCwd(), !this.hosted);
+         this.footer = new FooterComponent(this.session, this.footerDataProvider);
+         this.footer.setAutoCompactEnabled(this.session.autoCompactionEnabled);
+         this.footerContainer = new Container();
+@@ -507,6 +534,10 @@ export class InteractiveMode {
+         // Load hide thinking block setting
+         this.hideThinkingBlock = this.settingsManager.getHideThinkingBlock();
+         this.outputPad = this.settingsManager.getOutputPad();
++        if (this.hosted) {
++            initTheme(options.initialThemeSetting ?? "dark");
++            return;
++        }
+         // Register themes from resource loader and initialize
+         setRegisteredThemes(this.session.resourceLoader.getThemes().themes);
+         this.themeController = new InteractiveThemeController(this.ui, {
+@@ -759,20 +790,7 @@ export class InteractiveMode {
+         }
+         return true;
+     }
+-    async init() {
+-        if (this.isInitialized)
+-            return;
+-        this.registerSignalHandlers();
+-        // Load changelogs (only show new entries, skip for resumed sessions)
+-        this.changelogMarkdown = this.getChangelogForDisplay();
+-        this.extensionChangelogUpdates = this.getExtensionChangelogUpdates();
+-        // Fullscreen renders on the alternate screen, so text printed to stdout here would stay in the shell
+-        // after exit. Fullscreen shows the notice in the header instead (#11508).
+-        if (this.renderer.mode !== "fullscreen") {
+-            const modelScopeNotice = this.getModelScopeNotice();
+-            if (modelScopeNotice)
+-                console.log(modelScopeNotice);
+-        }
++    mountLayout() {
+         // Keep one component tree and remount it when changing renderers.
+         this.renderWidgets(); // Initialize with default spacer
+         const viewport = createChatViewport({
+@@ -798,6 +816,115 @@ export class InteractiveMode {
+             this.widgetContainerBelow,
+             this.footerContainer,
+         ]);
++    }
++    setHostedReady(ready = true) {
++        if (!this.hosted)
++            throw new Error("InteractiveMode is not hosted");
++        if (!this.hosted.ended)
++            this.hosted.ready = ready;
++    }
++    async dispatchHosted(action) {
++        const { host, ready, ended } = this.hosted;
++        if (!ready || ended || !this.isInitialized)
++            return;
++        try {
++            await host.onAction(action);
++        }
++        catch (error) {
++            if (!this.hosted.ended)
++                this.showError(error instanceof Error ? error.message : String(error));
++        }
++    }
++    submitHosted(text) {
++        if (!text)
++            return;
++        if (text.startsWith("!") || text.startsWith("@")) {
++            this.showError("Shell commands and file attachments are not supported in hosted mode");
++            return;
++        }
++        if (!text.startsWith("/")) {
++            void this.dispatchHosted({ type: "text", text });
++            return;
++        }
++        const name = text.slice(1).split(/\s/, 1)[0];
++        const args = text.slice(name.length + 1).trim();
++        if (name === "steer" && args)
++            void this.dispatchHosted({ type: "steer", text: args });
++        else if ((name === "abort" || name === "quit") && !args)
++            void this.dispatchHosted({ type: name });
++        else if (this.hosted.commands.has(name))
++            void this.dispatchHosted({ type: "command", name, args });
++        else
++            this.showError(`Unsupported hosted command: /${name}`);
++    }
++    initHosted() {
++        if (this.hosted.ended)
++            return;
++        this.mountLayout();
++        // Use the native editor without CustomEditor's app/extension shortcuts.
++        this.defaultEditor.onSubmit = (text) => this.submitHosted(text);
++        this.defaultEditor.handleInput = (data) => {
++            // The terminal normally delivers paste as a single event; don't interpret its fragments as shortcuts either.
++            if (!this.defaultEditor.isInPaste) {
++                if (matchesKey(data, "escape")) {
++                    void this.dispatchHosted({ type: "abort" });
++                    return;
++                }
++                if (matchesKey(data, "ctrl+d") && this.defaultEditor.getText() === "") {
++                    void this.dispatchHosted({ type: "quit" });
++                    return;
++                }
++                if (matchesKey(data, "ctrl+c")) {
++                    this.defaultEditor.setText("");
++                    return;
++                }
++                if (matchesKey(data, "ctrl+o")) {
++                    this.toggleToolOutputExpansion();
++                    return;
++                }
++            }
++            Editor.prototype.handleInput.call(this.defaultEditor, data);
++        };
++        // Gate at the terminal ingress, before fullscreen's viewport keys and mouse handlers.
++        const handleTerminalInput = this.renderer.handleTerminalInput.bind(this.renderer);
++        this.renderer.handleTerminalInput = (data) => {
++            if (this.hosted.ready && !this.hosted.ended)
++                handleTerminalInput(data);
++        };
++        this.headerContainer.addChild(new Text("Pi hosted · /steer <text> · Esc / /abort · /quit", 1, 0));
++        this.renderSessionEntries(this.sessionManager.buildContextEntries(), { updateFooter: true });
++        this.showRuntimeDiagnostics(this.options.startupDiagnostics ?? []);
++        this.ui.setFocus(this.defaultEditor);
++        this.subscribeToAgent();
++        this.isInitialized = true;
++        this.ui.start();
++        this.updateTerminalTitle();
++    }
++    async init() {
++        if (this.isInitialized)
++            return;
++        if (this.hosted) {
++            try {
++                this.initHosted();
++            }
++            catch (error) {
++                this.stop();
++                throw error;
++            }
++            return;
++        }
++        this.registerSignalHandlers();
++        // Load changelogs (only show new entries, skip for resumed sessions)
++        this.changelogMarkdown = this.getChangelogForDisplay();
++        this.extensionChangelogUpdates = this.getExtensionChangelogUpdates();
++        // Fullscreen renders on the alternate screen, so text printed to stdout here would stay in the shell
++        // after exit. Fullscreen shows the notice in the header instead (#11508).
++        if (this.renderer.mode !== "fullscreen") {
++            const modelScopeNotice = this.getModelScopeNotice();
++            if (modelScopeNotice)
++                console.log(modelScopeNotice);
++        }
++        this.mountLayout();
+         // Accept text while startup completes, but only enable interrupt, exit, and submission feedback.
+         this.defaultEditor.onAction("app.clear", () => this.handleCtrlC());
+         this.defaultEditor.onCtrlD = () => this.handleCtrlD();
+@@ -933,6 +1060,8 @@ export class InteractiveMode {
+      */
+     async run() {
+         await this.init();
++        if (this.hosted)
++            return this.hosted.lifetime.promise;
+         if (!process.env.PI_OFFLINE) {
+             const controller = new AbortController();
+             const timeout = setTimeout(() => controller.abort(), 15_000);
+@@ -1876,9 +2005,13 @@ export class InteractiveMode {
+      * whatever this returns, so they never reach into the tool registry themselves.
+      */
+     getRegisteredToolDefinition(toolName) {
++        if (this.hosted)
++            return undefined;
+         return this.session.extensionRunner.resolveToolRenderers(toolName, () => withBuiltInRenderers(toolName, this.session.getToolDefinition(toolName)));
+     }
+     getMarkdownTransformers() {
++        if (this.hosted)
++            return [];
+         return [this.mermaidMarkdownTransformer, ...this.session.extensionRunner.getMarkdownTransformers()];
+     }
+     /** Markdown of a changelog or release note that runs the Markdown transformers of the `changelog` type. */
+@@ -2915,6 +3048,8 @@ export class InteractiveMode {
+         });
+     }
+     async handleEvent(event) {
++        if (this.hosted?.ended)
++            return;
+         if (!this.isInitialized) {
+             await this.init();
+         }
+@@ -3029,7 +3164,7 @@ export class InteractiveMode {
+                         if (content.type === "toolCall") {
+                             if (!this.pendingTools.has(content.id)) {
+                                 const component = new ToolExecutionComponent(content.name, content.id, content.arguments, {
+-                                    showImages: this.settingsManager.getShowImages(),
++                                    showImages: !this.hosted && this.settingsManager.getShowImages(),
+                                     imageWidthCells: this.settingsManager.getImageWidthCells(),
+                                     outputPad: this.outputPad,
+                                 }, this.getRegisteredToolDefinition(content.name), this.ui, this.sessionManager.getCwd());
+@@ -3060,7 +3195,10 @@ export class InteractiveMode {
+                             retryAttempt > 0
+                                 ? `Aborted after ${retryAttempt} retry attempt${retryAttempt > 1 ? "s" : ""}`
+                                 : "Operation aborted";
+-                        this.streamingMessage.errorMessage = errorMessage;
++                        if (this.hosted)
++                            this.streamingMessage = { ...this.streamingMessage, errorMessage };
++                        else
++                            this.streamingMessage.errorMessage = errorMessage;
+                     }
+                     this.streamingComponent.updateContent(this.streamingMessage, false);
+                     if (this.streamingMessage.stopReason === "aborted" || this.streamingMessage.stopReason === "error") {
+@@ -3074,7 +3212,8 @@ export class InteractiveMode {
+                             });
+                         }
+                         this.pendingTools.clear();
+-                        this.maybeSuggestBugReport(this.streamingMessage);
++                        if (!this.hosted)
++                            this.maybeSuggestBugReport(this.streamingMessage);
+                     }
+                     else {
+                         // Args are now complete - trigger diff computation for edit tools
+@@ -3082,7 +3221,8 @@ export class InteractiveMode {
+                             component.setArgsComplete();
+                         }
+                         this.maybeShowThinkingDropNotice(this.streamingMessage);
+-                        this.maybeShowCacheMissNotice(this.streamingMessage);
++                        if (!this.hosted)
++                            this.maybeShowCacheMissNotice(this.streamingMessage);
+                     }
+                     this.streamingComponent = undefined;
+                     this.streamingMessage = undefined;
+@@ -3100,7 +3240,7 @@ export class InteractiveMode {
+                 let component = this.pendingTools.get(event.toolCallId);
+                 if (!component) {
+                     component = new ToolExecutionComponent(event.toolName, event.toolCallId, event.args, {
+-                        showImages: this.settingsManager.getShowImages(),
++                        showImages: !this.hosted && this.settingsManager.getShowImages(),
+                         imageWidthCells: this.settingsManager.getImageWidthCells(),
+                         outputPad: this.outputPad,
+                     }, this.getRegisteredToolDefinition(event.toolName), this.ui, this.sessionManager.getCwd());
+@@ -3121,7 +3261,7 @@ export class InteractiveMode {
+                 break;
+             }
+             case "tool_execution_end": {
+-                if (event.isError)
++                if (event.isError && !this.hosted)
+                     this.maybeShowInstallChangeWarning();
+                 const component = this.pendingTools.get(event.toolCallId);
+                 if (component) {
+@@ -3148,17 +3288,20 @@ export class InteractiveMode {
+                 // The session records deferred user bash results when the run settles; show them there too.
+                 this.flushPendingBashComponents();
+                 this.ui.requestRender();
+-                await this.checkShutdownRequested();
++                if (!this.hosted)
++                    await this.checkShutdownRequested();
+                 break;
+             case "compaction_start": {
+                 if (this.settingsManager.getShowTerminalProgress()) {
+                     this.ui.terminal.setProgress(true);
+                 }
+                 // Keep editor active; submissions are queued during compaction.
+-                this.autoCompactionEscapeHandler = this.defaultEditor.onEscape;
+-                this.defaultEditor.onEscape = () => {
+-                    this.session.abortCompaction();
+-                };
++                if (!this.hosted) {
++                    this.autoCompactionEscapeHandler = this.defaultEditor.onEscape;
++                    this.defaultEditor.onEscape = () => {
++                        this.session.abortCompaction();
++                    };
++                }
+                 const colorFn = isEmbeddedStatus(this.editor)
+                     ? (text) => (this.editor.borderColor ?? theme.getThinkingBorderColor(this.session.thinkingLevel || "off"))(text)
+                     : undefined;
+@@ -3211,16 +3354,19 @@ export class InteractiveMode {
+                         this.chatContainer.addChild(new ThemedText(() => theme.fg("error", errorMessage), 1, 0));
+                     }
+                 }
+-                void this.flushCompactionQueue({ willRetry: event.willRetry });
++                if (!this.hosted)
++                    void this.flushCompactionQueue({ willRetry: event.willRetry });
+                 this.ui.requestRender();
+                 break;
+             }
+             case "auto_retry_start": {
+                 // Set up escape to abort retry
+-                this.retryEscapeHandler = this.defaultEditor.onEscape;
+-                this.defaultEditor.onEscape = () => {
+-                    this.session.abortRetry();
+-                };
++                if (!this.hosted) {
++                    this.retryEscapeHandler = this.defaultEditor.onEscape;
++                    this.defaultEditor.onEscape = () => {
++                        this.session.abortRetry();
++                    };
++                }
+                 this.showStatusIndicator(new RetryStatusIndicator(this.ui, event.attempt, event.maxAttempts, event.delayMs));
+                 this.ui.requestRender();
+                 break;
+@@ -3314,6 +3460,8 @@ export class InteractiveMode {
+         this.ui.requestRender();
+     }
+     addCustomEntryToChat(entry) {
++        if (this.hosted)
++            return;
+         const renderer = this.session.extensionRunner.getEntryRenderer(entry.customType);
+         if (!renderer) {
+             return;
+@@ -3346,7 +3494,7 @@ export class InteractiveMode {
+             }
+             case "custom": {
+                 if (message.display) {
+-                    const renderer = this.session.extensionRunner.getMessageRenderer(message.customType);
++                    const renderer = this.hosted ? undefined : this.session.extensionRunner.getMessageRenderer(message.customType);
+                     const component = new CustomMessageComponent(message, renderer, this.getMarkdownThemeWithSettings(), this.outputPad, this.getMarkdownTransformers(), options?.messageId, options?.timestamp);
+                     component.setExpanded(this.toolOutputExpanded);
+                     this.chatContainer.addChild(component);
+@@ -3417,7 +3565,7 @@ export class InteractiveMode {
+         const renderedPendingTools = new Map();
+         // Cache misses are not persisted, unlike successful cache-warming usage.
+         // Re-derive them and inject them after the assistant messages that paid for them.
+-        const cacheMisses = this.settingsManager.getNotices().cacheMisses
++        const cacheMisses = !this.hosted && this.settingsManager.getNotices().cacheMisses
+             ? collectCacheMisses(this.sessionManager.getEntries(), this.session.modelRuntime)
+             : new Map();
+         if (options.updateFooter) {
+@@ -3449,7 +3597,7 @@ export class InteractiveMode {
+                 for (const content of message.content) {
+                     if (content.type === "toolCall") {
+                         const component = new ToolExecutionComponent(content.name, content.id, content.arguments, {
+-                            showImages: this.settingsManager.getShowImages(),
++                            showImages: !this.hosted && this.settingsManager.getShowImages(),
+                             imageWidthCells: this.settingsManager.getImageWidthCells(),
+                             outputPad: this.outputPad,
+                         }, this.getRegisteredToolDefinition(content.name), this.ui, this.sessionManager.getCwd());
+@@ -6205,12 +6353,18 @@ export class InteractiveMode {
+         }
+     }
+     stop(fullscreenExitOutput = this.settingsManager.getFullscreenExitOutput()) {
++        if (this.hosted) {
++            if (this.hosted.ended)
++                return;
++            this.hosted.ended = true;
++            this.hosted.lifetime.resolve();
++        }
+         this.disposeActiveSelector();
+         if (this.settingsManager.getShowTerminalProgress()) {
+             this.ui.terminal.setProgress(false);
+         }
+         this.clearStatusIndicator();
+-        this.themeController.disableAutoSync();
++        this.themeController?.disableAutoSync();
+         this.clearExtensionTerminalInputListeners();
+         this.footer.dispose();
+         this.footerDataProvider.dispose();
+@@ -6218,10 +6372,13 @@ export class InteractiveMode {
+             this.unsubscribe();
+         }
+         if (this.isInitialized) {
+-            this.stopInteractiveTui(fullscreenExitOutput);
++            if (this.hosted)
++                this.ui.stop();
++            else
++                this.stopInteractiveTui(fullscreenExitOutput);
+             this.isInitialized = false;
+         }
+         this.unregisterSignalHandlers();
+     }
+ }
+-//# sourceMappingURL=interactive-mode.js.map
+\ No newline at end of file
++//# sourceMappingURL=interactive-mode.js.map
+diff --git a/dist/modes/interactive/tui-renderer.d.ts b/dist/modes/interactive/tui-renderer.d.ts
+index 45a85f7..69df5f8 100644
+--- a/dist/modes/interactive/tui-renderer.d.ts
++++ b/dist/modes/interactive/tui-renderer.d.ts
+@@ -3,7 +3,8 @@ import { type TUI, TuiAltScreen, TuiMainScreen } from "@earendil-works/pi-tui";
+ export interface InteractiveTuiOptions {
+     readonly tuiMode: "regular" | "fullscreen";
+     readonly showHardwareCursor: boolean;
+-    readonly logDirectory: string;
++    readonly logDirectory?: string;
++    readonly hosted?: boolean;
+     readonly terminal?: Terminal;
+     readonly onRightClickPaste?: () => void;
+     readonly fullscreenCopyOnSelect?: boolean;
+@@ -19,4 +20,4 @@ export declare function createInteractiveTui(options: InteractiveTuiOptions & {
+ export declare function createInteractiveTui(options: InteractiveTuiOptions): TuiMainScreen | TuiAltScreen;
+ /** Stable reference for components while InteractiveMode replaces the active renderer. */
+ export declare function createInteractiveTuiReference(getTui: () => TUI): TUI;
+-//# sourceMappingURL=tui-renderer.d.ts.map
+\ No newline at end of file
++//# sourceMappingURL=tui-renderer.d.ts.map
+diff --git a/dist/modes/interactive/tui-renderer.js b/dist/modes/interactive/tui-renderer.js
+index fbdea33..dd6490c 100644
+--- a/dist/modes/interactive/tui-renderer.js
++++ b/dist/modes/interactive/tui-renderer.js
+@@ -16,11 +16,11 @@ export function createInteractiveTui(options) {
+                 const label = ` ↓ Jump to latest message${shortcut ? ` · ${shortcut}` : ""} `;
+                 return theme.bg("selectedBg", theme.fg("text", label));
+             },
+-            openUrl: openBrowser,
++            openUrl: options.hosted ? undefined : openBrowser,
+             onRightClickPaste: options.onRightClickPaste,
+-            copyOnSelect: options.fullscreenCopyOnSelect,
++            copyOnSelect: options.hosted ? false : options.fullscreenCopyOnSelect,
+             wheelScrollLines: options.fullscreenWheelScrollLines ?? "auto",
+-            copySelection: async (text) => {
++            copySelection: options.hosted ? () => "Clipboard is disabled in hosted mode" : async (text) => {
+                 try {
+                     await copyToClipboard(text);
+                     return true;
+@@ -64,4 +64,4 @@ export function createInteractiveTuiReference(getTui) {
+         getPrototypeOf: () => Reflect.getPrototypeOf(getTui()),
+     });
+ }
+-//# sourceMappingURL=tui-renderer.js.map
+\ No newline at end of file
++//# sourceMappingURL=tui-renderer.js.map
