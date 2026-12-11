@@ -31,7 +31,7 @@ export interface Candidate {
   actor: StoredActor;
   message: Letter;
 }
-/** Opaque, single-use proof that the Storage worker closed its Journal. */
+/** Opaque, single-use proof that Storage sealed business before supervised close. */
 export type StorageReleaseTicket = string;
 
 export interface StorageCommands {

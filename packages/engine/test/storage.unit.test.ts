@@ -132,13 +132,18 @@ await test('worker fences lock, proves init, and does not publish a rolled-back 
   assert.deepEqual(faults, []);
 });
 
-await test('sibling Storage holds the real writer fence until supervised finalize', async (t) => {
+await test('sibling Storage keeps the Journal and writer fence open until supervised finalize', async (t) => {
   const { worker, lock, root, identity, faults } = setup(t);
   const contender = worker();
   const epoch = randomUUID();
   const host = startStorage(epoch, (error) => faults.push(error));
   const port = structuredClone(host.businessPort, { transfer: [host.businessPort] });
   const business = new RpcPeer(port, epoch, {});
+  function readJournal() {
+    // The Journal holds an exclusive SQLite lock on its own file, distinct from the writer fence.
+    using db = new DatabaseSync(journalPath(identity), { readOnly: true });
+    return db.prepare('SELECT id FROM sessions').get()?.['id'];
+  }
   let ticket: string | undefined;
   let finalized = false;
   try {
@@ -159,10 +164,12 @@ await test('sibling Storage holds the real writer fence until supervised finaliz
     await assert.rejects(business.call('finalize', [ticket]), { code: 'PROTOCOL' });
     await host.fence();
     await assert.rejects(host.finalize(`${ticket}-wrong`), { code: 'FINALIZE' });
+    assert.throws(readJournal, /database is locked/u);
     await assert.rejects(contender.lock(lock), denied(/locked/u));
     await host.finalize(ticket);
     finalized = true;
     await assert.rejects(host.finalize(ticket), { code: 'FINALIZE' });
+    assert.equal(readJournal(), identity.root);
     await contender.lock(lock);
     await contender.init(identity, root.point);
     assert.deepEqual(await contender.recover(root.point), []);

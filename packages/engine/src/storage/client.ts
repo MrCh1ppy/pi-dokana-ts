@@ -173,7 +173,7 @@ export class StorageClient {
   ) {
     return this.call('decide', id, choice, reason, fence, at);
   }
-  /** Call only after draining business and proving Runtime retirement. */
+  /** Seal business after draining and proving Runtime retirement; leave the Journal and fence open. */
   prepareRelease() {
     // Retain the promise even if its ACK is unknown. Never issue a second request.
     return (this.preparing ??= this.call('prepareRelease').then((ticket) => {

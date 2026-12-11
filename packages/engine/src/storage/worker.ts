@@ -92,7 +92,7 @@ const peer = new RpcPeer(businessPort ?? parentPort, epoch, {
         throw new RpcError('Invalid or repeated Storage prepareRelease', 'not-applied', 'RELEASE');
       preparing = true;
       try {
-        service.closeJournal();
+        // Only supervision may close the Journal and release the writer fence.
         return (ticket = randomUUID());
       } catch (error) {
         throw storageFailure(error, true);
@@ -134,7 +134,7 @@ const supervisor = businessPort
             'not-applied',
             'FINALIZE',
           );
-        // Consume before touching the fence. Even an uncertain release cannot be retried.
+        // Consume before closing the Journal, then release the writer fence before replying.
         ticket = undefined;
         try {
           service.close();

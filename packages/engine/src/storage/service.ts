@@ -520,17 +520,13 @@ export class StorageService implements StorageCommands {
     });
   }
 
-  closeJournal() {
+  close() {
+    if (this.closed) return;
+    // Do not release the outer writer fence until journal close has succeeded.
     if (this.journal) {
       this.journal.close();
       delete this.journal;
     }
-  }
-
-  close() {
-    if (this.closed) return;
-    // Do not release the outer writer fence until journal close has succeeded.
-    this.closeJournal();
     this.release?.();
     delete this.release;
     this.closed = true;
