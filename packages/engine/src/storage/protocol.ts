@@ -31,6 +31,9 @@ export interface Candidate {
   actor: StoredActor;
   message: Letter;
 }
+/** Opaque, single-use proof that the Storage worker closed its Journal. */
+export type StorageReleaseTicket = string;
+
 export interface StorageCommands {
   lock(options: LockOptions): void;
   init(identity: Identity, root: Point): void;
@@ -64,5 +67,4 @@ export interface StorageCommands {
     fence: DecisionFence,
     at?: Point,
   ): Decision;
-  close(): void;
 }

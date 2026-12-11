@@ -13,14 +13,15 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
+import { MessageChannel } from 'node:worker_threads';
 import { messageId, sessionId } from '../dist/core/engine.js';
 import type { Delivery, SessionId } from '../dist/core/engine.js';
 import { agentMessage } from '../dist/core/mail.js';
-import { RpcError } from '../dist/core/rpc.js';
+import { RpcError, RpcPeer } from '../dist/core/rpc.js';
 import type { Change, Identity } from '../dist/core/store.js';
 import type { Point } from '../dist/core/wire.js';
 import { Journal } from '../dist/sqlite/journal.js';
-import { Storage } from '../dist/storage/client.js';
+import { startStorage, Storage, StorageClient } from '../dist/storage/client.js';
 
 function journalPath(identity: Identity) {
   const key = createHash('sha256')
@@ -129,6 +130,118 @@ await test('worker fences lock, proves init, and does not publish a rolled-back 
   await second.init(identity, root.point);
   assert.deepEqual(await second.recover(root.point), []);
   assert.deepEqual(faults, []);
+});
+
+await test('sibling Storage holds the real writer fence until supervised finalize', async (t) => {
+  const { worker, lock, root, identity, faults } = setup(t);
+  const contender = worker();
+  const epoch = randomUUID();
+  const host = startStorage(epoch, (error) => faults.push(error));
+  const port = structuredClone(host.businessPort, { transfer: [host.businessPort] });
+  const business = new RpcPeer(port, epoch, {});
+  let ticket: string | undefined;
+  let finalized = false;
+  try {
+    await host.ready;
+    await business.call('lock', [lock]);
+    await business.call('init', [identity, root.point]);
+    await business.call('recover', [root.point]);
+    await assert.rejects(host.finalize('not-prepared'), {
+      code: 'FINALIZE',
+      outcome: 'not-applied',
+    });
+    await assert.rejects(business.call('close', []), { code: 'PROTOCOL' });
+    await assert.rejects(contender.lock(lock), denied(/locked/u));
+    ticket = await business.call<string>('prepareRelease', []);
+    await assert.rejects(business.call('prepareRelease', []), { code: 'RELEASE' });
+    await assert.rejects(business.call('snapshot', []), { code: 'STORAGE_FENCED' });
+    await assert.rejects(business.call('spawn', [identity.root]), { code: 'STORAGE_FENCED' });
+    await assert.rejects(business.call('finalize', [ticket]), { code: 'PROTOCOL' });
+    await host.fence();
+    await assert.rejects(host.finalize(`${ticket}-wrong`), { code: 'FINALIZE' });
+    await assert.rejects(contender.lock(lock), denied(/locked/u));
+    await host.finalize(ticket);
+    finalized = true;
+    await assert.rejects(host.finalize(ticket), { code: 'FINALIZE' });
+    await contender.lock(lock);
+    await contender.init(identity, root.point);
+    assert.deepEqual(await contender.recover(root.point), []);
+    assert.deepEqual(faults, []);
+  } finally {
+    if (!finalized) await host.finalize(ticket ?? (await business.call('prepareRelease', [])));
+    business.close();
+    port.close();
+  }
+});
+
+await test('sibling Storage reports an unknown journal fault and allows only supervised release', async (t) => {
+  const { open, root, identity, lock, worker } = setup(t);
+  await (await open()).storage.close();
+  {
+    using db = new DatabaseSync(journalPath(identity));
+    db.exec(`CREATE TRIGGER fail_spawn BEFORE INSERT ON sessions
+      WHEN NEW.profile='fault' BEGIN SELECT RAISE(ROLLBACK, 'synthetic rollback'); END;`);
+  }
+  const epoch = randomUUID();
+  const fault = Promise.withResolvers<Error>();
+  const host = startStorage(epoch, fault.resolve);
+  const businessFaults: Error[] = [];
+  const client = new StorageClient(
+    host.businessPort,
+    epoch,
+    () => undefined,
+    (error) => {
+      businessFaults.push(error);
+    },
+  );
+  const contender = worker();
+  try {
+    await host.ready;
+    await client.lock(lock);
+    await client.init(identity, root.point);
+    await client.recover(root.point);
+    await Promise.all([
+      assert.rejects(client.spawn(identity.root, 'fault'), { outcome: 'unknown' }),
+      assert.rejects(client.spawn(identity.root, 'queued'), { code: 'STORAGE_FAULTED' }),
+    ]);
+    assert.match((await fault.promise).message, /rollback/iu);
+    await assert.rejects(client.snapshot(), { code: 'STORAGE_FAULTED' });
+    await assert.rejects(contender.lock(lock), denied(/locked/u));
+  } finally {
+    await host.finalize(await client.prepareRelease());
+    host.businessPort.close();
+  }
+  assert.deepEqual(businessFaults, []);
+  await contender.lock(lock);
+});
+
+await test('the business client never retries an unknown prepareRelease acknowledgement', async () => {
+  const { port1, port2 } = new MessageChannel();
+  const epoch = randomUUID();
+  let requests = 0;
+  const peer = new RpcPeer(port2, epoch, {
+    request(op) {
+      assert.equal(op, 'prepareRelease');
+      requests++;
+      throw new RpcError('Unconfirmed prepare', 'unknown', 'LOST_ACK');
+    },
+  });
+  const client = new StorageClient(
+    port1,
+    epoch,
+    () => undefined,
+    () => undefined,
+  );
+  try {
+    const first = client.prepareRelease();
+    await assert.rejects(first, { outcome: 'unknown', code: 'LOST_ACK' });
+    assert.equal(client.prepareRelease(), first);
+    assert.equal(requests, 1);
+  } finally {
+    peer.close();
+    port1.close();
+    port2.close();
+  }
 });
 
 await test('NEW acceptance survives early verified bind; settlement commits exactly one result', async (t) => {
