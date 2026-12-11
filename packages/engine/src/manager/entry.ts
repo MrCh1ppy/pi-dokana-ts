@@ -3,6 +3,7 @@ import { messageId, sessionId } from '../core/engine.js';
 import { RpcError, RpcPeer } from '../core/rpc.js';
 import { AgentWorkerClient, connectRootPeer } from '../runtime/client.js';
 import { StorageClient, type StorageReleaseTicket } from '../storage/client.js';
+import type { UserSubmit } from './api.js';
 import type { ManagerReady, ManagerWorkerData } from './client.js';
 import { startManager } from './manager.js';
 
@@ -40,6 +41,8 @@ const peer: RpcPeer = new RpcPeer(control, epoch, {
       });
       return manager ? manager.close() : startupTicket;
     }
+    if (op === 'submit' && Array.isArray(arg) && arg.length === 1)
+      return (await opened).submit(arg[0] as UserSubmit);
     if (!Array.isArray(arg) || !arg.every((value: unknown) => typeof value === 'string'))
       throw invalid();
     const args = arg;
@@ -52,14 +55,9 @@ const peer: RpcPeer = new RpcPeer(control, epoch, {
       case 'interrupt':
         if (args.length === 1 && id !== undefined) return manager.interrupt(sessionId(id));
         break;
-      case 'submit':
       case 'prompt':
         if (args.length === 2 && id !== undefined && value !== undefined)
-          return manager[op](sessionId(id), value);
-        break;
-      case 'steer':
-        if (args.length === 3 && id !== undefined && value !== undefined && text !== undefined)
-          return manager.steer(sessionId(id), value, text);
+          return manager.prompt(sessionId(id), value);
         break;
       case 'decide':
         if (

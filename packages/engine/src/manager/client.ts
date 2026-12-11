@@ -4,6 +4,7 @@ import { RpcError, RpcPeer } from '../core/rpc.js';
 import type { RoleSpec } from '../core/wire.js';
 import type { StorageReleaseTicket } from '../storage/client.js';
 import type { DokanaEvent, ManagedDokana, OpenDokanaOptions } from './api.js';
+export type { AdmissionReceipt, UserSubmit } from './api.js';
 
 export interface ManagerOptions extends Omit<OpenDokanaOptions, 'profile' | 'timing'> {
   epoch: string;
@@ -136,8 +137,7 @@ export function startManagerWorker(
   return {
     ready: ready.promise,
     exited: exited.promise,
-    submit: (id, text) => call('submit', id, text),
-    steer: (id, runId, text) => call('steer', id, runId, text),
+    submit: (request) => call('submit', request),
     prompt: (id, text) => call('prompt', id, text),
     interrupt: (id) => call('interrupt', id),
     inspect: () => call('inspect'),

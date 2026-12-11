@@ -17,6 +17,7 @@ import type {
   ManagedDokana,
   OpenDokanaOptions,
   RunOutcome,
+  UserSubmit,
 } from './api.js';
 
 type StoragePeer = Omit<StorageClient, 'prepareRelease'>;
@@ -137,7 +138,7 @@ export async function startManager<Release = void>(
   const slots = new Map<SessionId, Slot>();
   const owned = new Set<Slot>();
   const recipients = new Map<SessionId, Recipient>();
-  const runs = new Map<SessionId, DokanaInspection['runs'][number] & AdmissionReceipt>();
+  const runs = new Map<SessionId, DokanaInspection['runs'][number] & { runId: string }>();
   const stopped = new Set<SessionId>();
   const paused = new Set<SessionId>();
   const blocking = new Set<SessionId>();
@@ -408,7 +409,7 @@ export async function startManager<Release = void>(
     publish({ type: 'run_start', ...identity });
     return run;
   }
-  function runIdentity(id: SessionId, run: Run): AdmissionReceipt {
+  function runIdentity(id: SessionId, run: Run) {
     return { sessionId: id, generation: run.generation, runId: run.id };
   }
   function finish(id: SessionId, run: Run, outcome: RunOutcome, reason?: string) {
@@ -424,7 +425,7 @@ export async function startManager<Release = void>(
     input:
       | Omit<AgentInput & { kind: 'user' }, 'runId'>
       | Omit<AgentInput & { kind: 'mail' }, 'runId'>,
-  ) {
+  ): Promise<Omit<AdmissionReceipt, 'requestId'>> {
     authorize(slot);
     const prior = slot.run;
     if (prior?.ending || prior?.interrupted) throw rejected('Runtime run is ending');
@@ -444,7 +445,7 @@ export async function startManager<Release = void>(
       }
       throw error;
     }
-    return runIdentity(id, run);
+    return { ...runIdentity(id, run), disposition: prior ? 'steered' : 'started' };
   }
   function receive(slot: Slot, event: AgentEvent) {
     const id = slot.id;
@@ -846,16 +847,23 @@ export async function startManager<Release = void>(
     phase = 'open';
     for (const id of resume) wake(id);
 
-    async function userInput(
-      raw: SessionId,
-      text: string,
-      mode: 'legacy' | 'submit' | 'steer',
-      expected?: string,
-    ) {
+    async function submit(raw: unknown): Promise<AdmissionReceipt> {
       check();
-      const id = sessionId(raw);
+      if (typeof raw !== 'object' || !raw || Array.isArray(raw))
+        throw rejected('Invalid user submission');
+      const request = raw as Record<string, unknown>;
+      const {
+        requestId,
+        sessionId: rawId,
+        text,
+        mode,
+        expectedRunId,
+        expectedGeneration,
+      } = request;
+      if (!nonempty(requestId) || !nonempty(rawId) || (mode !== 'prompt' && mode !== 'steer'))
+        throw rejected('Invalid user submission');
+      const id = sessionId(rawId);
       if (!nonempty(text)) throw rejected('Empty prompt');
-      if (mode === 'steer' && !nonempty(expected)) throw staleRun();
       return enqueue(id, async () => {
         check();
         let slot = slots.get(id);
@@ -864,7 +872,8 @@ export async function startManager<Release = void>(
           if (
             !slot ||
             !run ||
-            run.id !== expected ||
+            run.id !== expectedRunId ||
+            run.generation !== expectedGeneration ||
             run.ending ||
             run.interrupted ||
             blocking.has(id) ||
@@ -872,10 +881,11 @@ export async function startManager<Release = void>(
             !owns(slot)
           )
             throw staleRun();
+          const receipt = await admit(slot, id, { kind: 'user', text });
+          wake(id);
+          return { requestId, ...receipt };
         }
         if (blocking.has(id) || stopped.has(id)) throw rejected('Session is stopping');
-        if (mode === 'submit' && slot?.run)
-          throw new RpcError('Session already has a run', 'not-applied', 'RUN_ACTIVE');
         if (!slot || paused.has(id)) {
           const { sessions, messages } = await storage.snapshot();
           check();
@@ -892,22 +902,22 @@ export async function startManager<Release = void>(
         paused.delete(id);
         const receipt = await admit(slot, id, { kind: 'user', text });
         wake(id);
-        return receipt;
+        return { requestId, ...receipt };
       });
     }
 
     return {
       root,
       branch,
-      async prompt(raw, text) {
-        await userInput(raw, text, 'legacy');
+      async prompt(id, text) {
+        await submit({
+          requestId: randomUUID(),
+          sessionId: id,
+          mode: 'prompt',
+          text,
+        } satisfies UserSubmit);
       },
-      submit(raw, text) {
-        return userInput(raw, text, 'submit');
-      },
-      steer(raw, runId, text) {
-        return userInput(raw, text, 'steer', runId);
-      },
+      submit,
       async interrupt(raw) {
         check();
         const id = sessionId(raw);

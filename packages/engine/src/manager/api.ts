@@ -46,13 +46,24 @@ export interface DokanaRun {
   readonly reason?: string;
 }
 
-export type AdmissionReceipt = Readonly<RunIdentity>;
+export type UserSubmit = Readonly<
+  {
+    requestId: string;
+    sessionId: SessionId;
+    text: string;
+  } & ({ mode: 'prompt' } | { mode: 'steer'; expectedRunId: string; expectedGeneration: number })
+>;
+
+export type AdmissionReceipt = Readonly<
+  RunIdentity & {
+    requestId: string;
+    disposition: 'started' | 'steered';
+  }
+>;
 
 export interface ManagedDokana<Release = void> extends Omit<Dokana, 'close' | 'inspect'> {
-  /** Start a new run; never implicitly steer. */
-  submit(id: SessionId, text: string): Promise<AdmissionReceipt>;
-  /** Steer only the exact live run named by the caller. */
-  steer(id: SessionId, runId: string, text: string): Promise<AdmissionReceipt>;
+  /** Choose admission inside the recipient lane; explicit steer never retargets. */
+  submit(request: UserSubmit): Promise<AdmissionReceipt>;
   inspect(): Promise<
     DokanaInspection & { readonly runs: readonly (DokanaRun & { readonly runId: string })[] }
   >;

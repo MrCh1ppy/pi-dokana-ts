@@ -376,28 +376,55 @@ await test('failed runs publish a safe reason and the next run resets it on the 
   );
 });
 
-await test('submit and explicit steer acknowledge admission and never retarget a stale run', async (t) => {
+await test('submit serializes concurrent prompts and fences explicit steer across consecutive runs', async (t) => {
   const { open, runtimes } = fixture(t);
   const engine = await open();
   const root = runtimes[0];
   assert.ok(root);
   const events: DokanaEvent[] = [];
   engine.subscribe((event) => events.push(event));
-  const first = await engine.submit(engine.root, 'first');
+  const prompt = (requestId: string) =>
+    engine.submit({ mode: 'prompt', requestId, sessionId: engine.root, text: requestId });
+  const steer = (requestId: string, expectedRunId: string, expectedGeneration: number) =>
+    engine.submit({
+      mode: 'steer',
+      requestId,
+      sessionId: engine.root,
+      text: requestId,
+      expectedRunId,
+      expectedGeneration,
+    });
+  const [first, followup] = await Promise.all([prompt('first'), prompt('followup')]);
+  assert.equal(first.disposition, 'started');
+  assert.equal(first.requestId, 'first');
+  assert.equal(first.sessionId, engine.root);
+  assert.deepEqual(followup, { ...first, requestId: 'followup', disposition: 'steered' });
   assert.equal(first.runId, root.input?.runId);
   assert.equal(
     events.some((event) => event.type === 'run_end'),
     false,
   );
-  await assert.rejects(engine.submit(engine.root, 'not a steer'), { code: 'RUN_ACTIVE' });
-  assert.deepEqual(await engine.steer(engine.root, first.runId, 'steer'), first);
+  await assert.rejects(steer('wrong generation', first.runId, first.generation + 1), {
+    code: 'STALE_RUN',
+  });
+  assert.deepEqual(await steer('explicit', first.runId, first.generation), {
+    ...followup,
+    requestId: 'explicit',
+  });
+  // The steer is queued first, but settlement revokes the run before that request takes the lane.
+  const late = steer('ending', first.runId, first.generation);
   root.settle('success');
-  await assert.rejects(engine.steer(engine.root, first.runId, 'ending'), { code: 'STALE_RUN' });
-  const second = await engine.submit(engine.root, 'second');
+  const next = prompt('second');
+  await assert.rejects(late, { code: 'STALE_RUN' });
+  const second = await next;
+  assert.equal(second.disposition, 'started');
   assert.notEqual(first.runId, second.runId);
   assert.equal(first.generation, second.generation);
-  await assert.rejects(engine.steer(engine.root, first.runId, 'stale'), { code: 'STALE_RUN' });
-  assert.equal(root.steerings.length, 1);
+  await assert.rejects(steer('stale', first.runId, first.generation), { code: 'STALE_RUN' });
+  assert.deepEqual(
+    root.steerings.map((input) => input.kind === 'user' && input.text),
+    ['followup', 'explicit'],
+  );
   assert.equal((await engine.inspect()).runs[0]?.runId, second.runId);
   assert.deepEqual(
     events.flatMap((event) => ('runId' in event ? [event.runId] : [])),
@@ -410,7 +437,9 @@ await test('root position integrity failure is fatal and does not replace the ro
   const engine = await open();
   const root = runtimes[0];
   assert.ok(root);
-  const { runId } = await engine.submit(engine.root, 'user input');
+  await engine.prompt(engine.root, 'user input');
+  assert.ok(root.input);
+  const { runId } = root.input;
   root.handlers.event({
     type: 'settled',
     point: { ...root.point(), file: 'different history' },
@@ -418,7 +447,7 @@ await test('root position integrity failure is fatal and does not replace the ro
     runId,
   });
   await eventually(async () => (await engine.inspect()).fault);
-  await assert.rejects(engine.submit(engine.root, 'refused'), /history identity changed/u);
+  await assert.rejects(engine.prompt(engine.root, 'refused'), /history identity changed/u);
   assert.equal(runtimes.length, 1);
   assert.equal((await engine.inspect()).runs[0]?.outcome, 'failed');
 });
@@ -491,9 +520,29 @@ await test('Manager Worker uses the Host epoch and returns a ticket without exit
   try {
     const { root, engineEpoch } = await manager.ready;
     assert.equal(engineEpoch, epoch);
-    const receipt = await manager.submit(root, 'accepted');
+    const receipt = await manager.submit({
+      mode: 'prompt',
+      requestId: 'launch',
+      sessionId: root,
+      text: 'accepted',
+    });
     assert.equal((await manager.inspect()).runs[0]?.runId, receipt.runId);
-    assert.deepEqual(await manager.steer(root, receipt.runId, 'steer'), receipt);
+    const steer = {
+      mode: 'steer' as const,
+      requestId: 'steer',
+      sessionId: root,
+      text: 'steer',
+      expectedRunId: receipt.runId,
+      expectedGeneration: receipt.generation,
+    };
+    await assert.rejects(manager.submit({ ...steer, expectedGeneration: receipt.generation + 1 }), {
+      code: 'STALE_RUN',
+    });
+    assert.deepEqual(await manager.submit(steer), {
+      ...receipt,
+      requestId: 'steer',
+      disposition: 'steered',
+    });
     const closing = manager.close();
     assert.equal(manager.close(), closing);
     const ticket = await closing;
